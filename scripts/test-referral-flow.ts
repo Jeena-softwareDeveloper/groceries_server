@@ -83,16 +83,17 @@ async function runTest() {
 
     // ── 2. TEST CUSTOMER SIGNUP VIA STAFF REFERRAL ──
     header('STEP 2: Test Customer Signup via Staff Referral');
-    // Create OTP session and verify with staff referral code directly through auth.service
+    // Generate dynamic 6-digit OTP session and verify with staff referral code
+    const generatedOtp = Math.floor(100000 + Math.random() * 900000).toString();
     await prisma.otpSession.create({
       data: {
         phone: testPhone,
-        otp: '123456',
+        otp: generatedOtp,
         expiresAt: new Date(Date.now() + 10 * 60 * 1000),
       }
     });
 
-    const tokens = await verifyCustomerOtp(testPhone, '123456', 'TestDevice', undefined, undefined, undefined, undefined, testStaffCode);
+    const tokens = await verifyCustomerOtp(testPhone, generatedOtp, 'TestDevice', undefined, undefined, undefined, undefined, testStaffCode);
     if (!tokens.accessToken) fail('verifyCustomerOtp did not return accessToken');
 
     const customer = await prisma.customer.findUnique({ where: { phone: testPhone } });
