@@ -113,7 +113,7 @@ export async function requestCustomerOtp(
   };
 }
 
-export async function verifyCustomerOtp(phone: string, otp: string, deviceName?: string, ipAddress?: string, deviceId?: string, deviceModel?: string, osVersion?: string, staffReferralCode?: string) {
+export async function verifyCustomerOtp(phone: string, otp: string, deviceName?: string, ipAddress?: string, deviceId?: string, deviceModel?: string, osVersion?: string, staffReferralCode?: string | null) {
   const normalized = assertValidPhone(phone);
 
   if (!/^\d{6}$/.test(otp)) {
@@ -149,8 +149,9 @@ export async function verifyCustomerOtp(phone: string, otp: string, deviceName?:
 
     // Resolve staff referral code to a staffId if provided
     let staffId: string | undefined;
-    if (staffReferralCode) {
-      const staff = await prisma.staff.findUnique({ where: { code: staffReferralCode.toUpperCase() } });
+    if (staffReferralCode && staffReferralCode.trim()) {
+      const cleanCode = staffReferralCode.trim().toUpperCase();
+      const staff = await prisma.staff.findUnique({ where: { code: cleanCode } });
       if (staff) staffId = staff.id;
     }
 
@@ -158,14 +159,19 @@ export async function verifyCustomerOtp(phone: string, otp: string, deviceName?:
       data: {
         phone: normalized,
         wallet: { create: {} },
-        ...(staffId ? { staffId, staffReferralCode: staffReferralCode!.toUpperCase() } : {}),
+        ...(staffId ? { staffId } : {}),
       },
     });
 
     // Log a CUSTOMER_ONBOARDED audit event for the referring staff
     if (staffId) {
       await prisma.staffAuditLog.create({
-        data: { staffId, action: 'CUSTOMER_ONBOARDED', platform: 'App' }
+        data: {
+          staffId,
+          action: 'CUSTOMER_ONBOARDED',
+          platform: 'App',
+          metadata: JSON.stringify({ customerId: customer.id, phone: customer.phone }),
+        }
       }).catch(() => {}); // non-critical
     }
 
@@ -175,6 +181,23 @@ export async function verifyCustomerOtp(phone: string, otp: string, deviceName?:
       title: '👋 Welcome to All Time Market!',
       body: 'Find fresh groceries and daily essentials from your favorite local shops with quick delivery!',
     }).catch(() => {});
+  } else if (!customer.staffId && staffReferralCode && staffReferralCode.trim()) {
+    const cleanCode = staffReferralCode.trim().toUpperCase();
+    const staff = await prisma.staff.findUnique({ where: { code: cleanCode } });
+    if (staff) {
+      customer = await prisma.customer.update({
+        where: { id: customer.id },
+        data: { staffId: staff.id },
+      });
+      await prisma.staffAuditLog.create({
+        data: {
+          staffId: staff.id,
+          action: 'CUSTOMER_ONBOARDED',
+          platform: 'App',
+          metadata: JSON.stringify({ customerId: customer.id, phone: customer.phone }),
+        }
+      }).catch(() => {});
+    }
   }
 
   if (customer.isBlocked) throw new ForbiddenError('This account is suspended. Please contact support.');

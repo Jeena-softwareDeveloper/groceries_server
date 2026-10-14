@@ -20,7 +20,7 @@ const otpVerifySchema = z.object({
   deviceId: z.string().optional(),
   deviceModel: z.string().optional(),
   osVersion: z.string().optional(),
-  staffReferralCode: z.string().optional(),
+  staffReferralCode: z.string().optional().nullable(),
 });
 const loginSchema = z.object({ email: z.string().email(), password: z.string().min(6), deviceId: z.string().optional(), deviceModel: z.string().optional(), osVersion: z.string().optional() });
 const refreshSchema = z.object({ refreshToken: z.string().min(1) });

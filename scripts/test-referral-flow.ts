@@ -83,29 +83,21 @@ async function runTest() {
 
     // ── 2. TEST CUSTOMER SIGNUP VIA STAFF REFERRAL ──
     header('STEP 2: Test Customer Signup via Staff Referral');
-    // Simulate customer OTP verification with staff referral code
-    // In auth.service, if customer is new, staffId is resolved and CUSTOMER_ONBOARDED is logged
-    const resolvedStaff = await prisma.staff.findUnique({ where: { code: testStaffCode } });
-    if (!resolvedStaff) fail('Staff not found by code');
-
-    const customer = await prisma.customer.create({
+    // Create OTP session and verify with staff referral code directly through auth.service
+    await prisma.otpSession.create({
       data: {
         phone: testPhone,
-        name: `Referred Customer ${timestamp}`,
-        wallet: { create: {} },
-        staffId: resolvedStaff!.id,
+        otp: '123456',
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000),
       }
     });
-    testCustomerId = customer.id;
 
-    await prisma.staffAuditLog.create({
-      data: {
-        staffId: resolvedStaff!.id,
-        action: 'CUSTOMER_ONBOARDED',
-        platform: 'App',
-        metadata: JSON.stringify({ customerId: customer.id, phone: customer.phone })
-      }
-    });
+    const tokens = await verifyCustomerOtp(testPhone, '123456', 'TestDevice', undefined, undefined, undefined, undefined, testStaffCode);
+    if (!tokens.accessToken) fail('verifyCustomerOtp did not return accessToken');
+
+    const customer = await prisma.customer.findUnique({ where: { phone: testPhone } });
+    if (!customer) fail('Customer not created by verifyCustomerOtp');
+    testCustomerId = customer.id;
 
     const verifyCustomer = await prisma.customer.findUnique({
       where: { id: customer.id },
