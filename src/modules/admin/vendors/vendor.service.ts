@@ -260,7 +260,29 @@ export async function updateVendor(id: string, data: any) {
   for (const [inputKey, value] of Object.entries(data)) {
     const schemaKey = fieldMap[inputKey] ?? inputKey;
     if (updatableFields.includes(schemaKey) && value !== undefined) {
-      updateData[schemaKey] = value;
+      if (schemaKey === 'deliveryRadius') {
+        if (value === '' || value === null || isNaN(Number(value))) {
+          updateData[schemaKey] = 5;
+        } else {
+          updateData[schemaKey] = parseFloat(String(value));
+        }
+      } else if (schemaKey === 'minOrderValue') {
+        if (value === '' || value === null || isNaN(Number(value))) {
+          updateData[schemaKey] = 0;
+        } else {
+          updateData[schemaKey] = parseFloat(String(value));
+        }
+      } else if (schemaKey === 'latitude' || schemaKey === 'longitude') {
+        if (value === '' || value === null || isNaN(Number(value))) {
+          updateData[schemaKey] = null;
+        } else {
+          updateData[schemaKey] = parseFloat(String(value));
+        }
+      } else if (schemaKey === 'isOpen') {
+        updateData[schemaKey] = typeof value === 'boolean' ? value : String(value).toLowerCase() === 'true';
+      } else {
+        updateData[schemaKey] = value;
+      }
     }
   }
 
