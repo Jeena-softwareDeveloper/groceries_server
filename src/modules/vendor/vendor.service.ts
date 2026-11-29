@@ -16,6 +16,10 @@ export async function getVendorProfile(vendorId: string) {
     include: { area: { include: { district: true } } },
   });
   if (!vendor) throw new NotFoundError('Vendor not found');
+  if (vendor.isVerified && vendor.premiumExpiresAt && new Date() > new Date(vendor.premiumExpiresAt)) {
+    await prisma.vendor.update({ where: { id: vendorId }, data: { isVerified: false } });
+    vendor.isVerified = false;
+  }
   return vendor;
 }
 
@@ -185,7 +189,10 @@ export async function listVendorProducts(vendorId: string, page = 1, limit = 20,
 }
 
 export async function createProduct(vendorId: string, data: ProductInput) {
-  const { categoryId, subCategoryId, name, description, brand, mrp, sellingPrice, unit, weight, tags, stock, images } = data;
+  const { categoryId, subCategoryId, name, description, brand, mrp, sellingPrice, wholesalePrice, unit, weight, tags, stock, images, minOrderQty, moq } = data;
+  if (!images || images.length === 0) {
+    throw new ValidationError('At least one product photo is required');
+  }
   const category = await prisma.category.findUnique({ where: { id: categoryId } });
   if (!category) throw new ValidationError('Category not found — vendors cannot create categories');
   if (subCategoryId) {
@@ -196,6 +203,7 @@ export async function createProduct(vendorId: string, data: ProductInput) {
   const vendor = await prisma.vendor.findUnique({ where: { id: vendorId }, select: { code: true } });
   const vendorPrefix = vendor?.code ? vendor.code.split('-')[1] || 'VND' : 'VND';
   const sku = `ATM-${vendorPrefix}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+  const resolvedMoq = minOrderQty ?? moq ?? 1;
 
   const product = await prisma.product.create({
     data: {
@@ -204,14 +212,29 @@ export async function createProduct(vendorId: string, data: ProductInput) {
       name, slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, ''), sku,
       description: description || null, 
       brand: brand || null,
-      mrp, sellingPrice, unit, 
+      mrp, sellingPrice,
+      wholesalePrice: wholesalePrice != null ? wholesalePrice : sellingPrice,
+      unit, 
+      minOrderQty: resolvedMoq,
       weight: weight || null,
-      status: 'DRAFT',
+      status: 'PENDING_REVIEW',
       tags: Array.isArray(tags) ? tags.join(',') : (typeof tags === 'string' ? tags : null),
       inventory: { create: { stock: stock ?? 0 } },
-      ...(images?.length ? { images: { create: images.map((img, i) => ({ url: img.url, isPrimary: img.isPrimary ?? (i === 0), sortOrder: i })) } } : {}),
+      images: {
+        create: images.map((img, i) => ({
+          url: img.url,
+          isPrimary: img.isPrimary ?? (i === 0),
+          sortOrder: i
+        }))
+      },
+      approvals: {
+        create: {
+          vendorId,
+          status: 'PENDING',
+        }
+      }
     },
-    include: { inventory: true, category: true, images: true },
+    include: { inventory: true, category: true, images: true, approvals: true },
   });
   await invalidateVendorCache(vendorId);
   return product;
@@ -228,6 +251,23 @@ export async function updateProduct(vendorId: string, productId: string, data: P
   // Allow stock update inline
   const { stock, images, ...productData } = data as any;
 
+  if (images !== undefined) {
+    if (!Array.isArray(images) || images.length === 0) {
+      throw new ValidationError('At least one product photo is required');
+    }
+  }
+
+  if (productData.moq !== undefined && productData.minOrderQty === undefined) {
+    productData.minOrderQty = productData.moq;
+  }
+  delete productData.moq;
+  if (productData.minOrderQty !== undefined) {
+    productData.minOrderQty = Math.max(1, parseInt(productData.minOrderQty, 10) || 1);
+  }
+  if (productData.wholesalePrice !== undefined && productData.wholesalePrice !== null) {
+    productData.wholesalePrice = Number(productData.wholesalePrice);
+  }
+
   // Strip protected fields and relations
   const protectedFields = ['id', 'vendorId', 'createdAt', 'updatedAt', 'status', 'images', 'stock', 'sku'];
   protectedFields.forEach((f) => delete productData[f]);
@@ -239,7 +279,7 @@ export async function updateProduct(vendorId: string, productId: string, data: P
 
   const updated = await prisma.product.update({
     where: { id: productId },
-    data: { ...productData, status: 'DRAFT' }, // editing resets to DRAFT, requires re-approval
+    data: { ...productData, status: 'PENDING_REVIEW' }, // editing automatically submits for approval
     include: { inventory: true, images: true },
   });
 
@@ -263,6 +303,21 @@ export async function updateProduct(vendorId: string, productId: string, data: P
         })),
       });
     }
+  }
+
+  // Ensure approval request exists and is PENDING
+  const existingApproval = await prisma.productApproval.findFirst({
+    where: { productId },
+  });
+  if (existingApproval) {
+    await prisma.productApproval.update({
+      where: { id: existingApproval.id },
+      data: { status: 'PENDING', rejectionReason: null, adminNotes: null, reviewedAt: null, reviewedBy: null },
+    });
+  } else {
+    await prisma.productApproval.create({
+      data: { productId, vendorId, status: 'PENDING' },
+    });
   }
 
   await invalidateVendorCache(vendorId);
@@ -336,7 +391,17 @@ export async function adminUpdateProduct(productId: string, data: Partial<Produc
     if (!cat) throw new ValidationError('Category not found');
   }
 
-  const { stock, images, ...productData } = data;
+  const { stock, images, ...productData } = data as any;
+  if (productData.moq !== undefined && productData.minOrderQty === undefined) {
+    productData.minOrderQty = productData.moq;
+  }
+  delete productData.moq;
+  if (productData.minOrderQty !== undefined) {
+    productData.minOrderQty = Math.max(1, parseInt(productData.minOrderQty, 10) || 1);
+  }
+  if (productData.wholesalePrice !== undefined && productData.wholesalePrice !== null) {
+    productData.wholesalePrice = Number(productData.wholesalePrice);
+  }
   const protectedFields = ['id', 'vendorId', 'createdAt', 'updatedAt', 'images', 'stock'];
   protectedFields.forEach((f) => delete (productData as any)[f]);
 
@@ -702,7 +767,7 @@ export async function rejectProductApproval(approvalId: string, adminId: string,
       data: { status: 'REJECTED', rejectionReason: reason, reviewedBy: adminId, reviewedAt: new Date() },
     });
 
-    await tx.product.update({ where: { id: approval.productId }, data: { status: 'DRAFT' } });
+    await tx.product.update({ where: { id: approval.productId }, data: { status: 'REJECTED' } });
 
     await tx.notification.create({
       data: {

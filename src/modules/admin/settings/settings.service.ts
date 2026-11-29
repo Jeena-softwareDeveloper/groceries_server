@@ -12,6 +12,30 @@ const DEFAULT_SETTINGS: Record<string, unknown> = {
   featureFlags: { wallet: false, cod: true, vendorApprovalRequired: true },
   minAppVersion: '0.1.0',
   playStoreUrl: '',
+  premiumSeller: {
+    upiId: 'alltimemarket@upi',
+    merchantName: 'All Time Market',
+    qrCodeUrl: '',
+    price: 499,
+    originalPrice: 999,
+    durationDays: 30,
+    guaranteeAmount: '2,00,000',
+    guaranteeText: '₹2,00,000 Buyer Guarantee',
+    offerText: 'Special Launch Offer 50% OFF',
+    benefits: [
+      'Official Blue Tick Badge on store & products',
+      '₹2,00,000 Transaction & Quality Guarantee badge for buyers',
+      'Higher ranking in buyer search results',
+      'Verified Supplier trust badge',
+      'Priority customer support',
+      'Featured seller placement',
+    ],
+    plans: [
+      { id: '1_MONTH', name: '1 Month', price: 499, originalPrice: 999, durationDays: 30, popular: false },
+      { id: '3_MONTHS', name: '3 Months', price: 1299, originalPrice: 2999, durationDays: 90, popular: true },
+      { id: '1_YEAR', name: '1 Year', price: 3999, originalPrice: 9999, durationDays: 365, popular: false },
+    ],
+  },
 };
 
 export async function getSettings() {

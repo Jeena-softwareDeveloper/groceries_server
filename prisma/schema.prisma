@@ -3,8 +3,8 @@ generator client {
 }
 
 datasource db {
-  // provider = "sqlite"
-  provider = "postgresql"
+  provider = "sqlite"
+  // provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -102,6 +102,9 @@ model Vendor {
   staffId           String?
   referredByStaff   Staff?        @relation("StaffReferredVendors", fields: [staffId], references: [id], onDelete: SetNull)
   pushToken         String?
+  isVerified        Boolean      @default(false)
+  premiumExpiresAt  DateTime?
+  premiumPlanId     String?
   createdAt         DateTime     @default(now())
   updatedAt         DateTime     @updatedAt
 
@@ -120,6 +123,7 @@ model Vendor {
   settlement         VendorSettlement?
   wallet             VendorWallet?
   walletTransactions VendorWalletTransaction[]
+  verificationRequests VendorVerificationRequest[]
 
   @@index([areaId])
   @@index([districtId])
@@ -222,9 +226,11 @@ model Product {
   barcode         String?
   mrp             Decimal       
   sellingPrice    Decimal       
+  wholesalePrice  Decimal?
   unit            String
   weight          String?
   weightGrams     Float?
+  minOrderQty     Int           @default(1)
   hsnCode         String?
   taxPct          Decimal       @default(0)
   commissionPct   Decimal       @default(5)
@@ -897,6 +903,32 @@ model VendorWalletTransaction {
 
   @@index([vendorId])
   @@index([settlementId])
+  @@index([createdAt])
+}
+
+model VendorVerificationRequest {
+  id              String    @id @default(cuid())
+  vendorId        String
+  vendor          Vendor    @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  planId          String?
+  planName        String
+  amount          Decimal
+  durationDays    Int       @default(30)
+  upiId           String
+  utrNumber       String
+  screenshotUrl   String
+  status          String    @default("PENDING") // PENDING, APPROVED, REJECTED
+  adminNotes      String?
+  rejectionReason String?
+  reviewedBy      String?
+  reviewedAt      DateTime?
+  startsAt        DateTime?
+  expiresAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([vendorId])
+  @@index([status])
   @@index([createdAt])
 }
 

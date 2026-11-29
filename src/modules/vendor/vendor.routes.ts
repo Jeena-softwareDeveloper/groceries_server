@@ -169,3 +169,26 @@ vendorRoutes.put('/offers/:id', async (req, res, next) => {
 vendorRoutes.delete('/offers/:id', async (req, res, next) => {
   try { await svc.deleteVendorOffer(req.user!.sub, paramId(req)); sendSuccess(res, { deleted: true }); } catch (e) { next(e); }
 });
+
+
+// ─── Premium Verification ─────────────────────────────────────────────────────
+vendorRoutes.get('/premium/config', async (_req, res, next) => {
+  try {
+    const { getPremiumConfig } = await import('../verification/verification.service.js');
+    sendSuccess(res, await getPremiumConfig());
+  } catch (e) { next(e); }
+});
+
+vendorRoutes.get('/premium/status', async (req, res, next) => {
+  try {
+    const { getVendorPremiumStatus } = await import('../verification/verification.service.js');
+    sendSuccess(res, await getVendorPremiumStatus(req.user!.sub));
+  } catch (e) { next(e); }
+});
+
+vendorRoutes.post('/premium/subscribe', async (req, res, next) => {
+  try {
+    const { submitVerificationPayment } = await import('../verification/verification.service.js');
+    sendSuccess(res, await submitVerificationPayment(req.user!.sub, req.body), 201);
+  } catch (e) { next(e); }
+});

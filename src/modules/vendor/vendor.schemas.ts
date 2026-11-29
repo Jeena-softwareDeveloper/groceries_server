@@ -29,9 +29,12 @@ export const productSchema = z.object({
   barcode: z.string().optional().nullable(),
   mrp: z.number().min(0),
   sellingPrice: z.number().min(0),
+  wholesalePrice: z.number().min(0).optional().nullable(),
   unit: z.string().min(1, 'Unit is required'),
   weight: z.string().optional().nullable(),
   weightGrams: z.number().min(0).optional().nullable(),
+  minOrderQty: z.number().int().min(1, 'MOQ must be at least 1').optional(),
+  moq: z.number().int().min(1).optional(),
   hsnCode: z.string().optional().nullable(),
   tags: z.string().optional().nullable(),
   stock: z.number().int().min(0).optional(),
@@ -41,7 +44,7 @@ export const productSchema = z.object({
       url: z.string().url('Invalid image URL'),
       isPrimary: z.boolean().optional(),
     })
-  ).optional(),
+  ).min(1, 'At least one product photo is required'),
 });
 
 export const offerSchema = z.object({

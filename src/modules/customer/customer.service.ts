@@ -522,6 +522,8 @@ export async function listShops(districtIdInput?: string, areaId?: string, categ
       latitude: true,
       longitude: true,
       deliveryRadius: true,
+      isVerified: true,
+      premiumExpiresAt: true,
       _count: { select: { products: { where: { status: { in: ['PUBLISHED', 'APPROVED'] }, isActive: true } } } },
     } as any,
     orderBy: { rating: 'desc' },
@@ -548,6 +550,8 @@ export async function listShops(districtIdInput?: string, areaId?: string, categ
         latitude: true,
         longitude: true,
         deliveryRadius: true,
+        isVerified: true,
+        premiumExpiresAt: true,
         _count: { select: { products: { where: { status: { in: ['PUBLISHED', 'APPROVED'] }, isActive: true } } } },
       } as any,
       orderBy: { rating: 'desc' },
@@ -574,6 +578,8 @@ export async function listShops(districtIdInput?: string, areaId?: string, categ
         latitude: true,
         longitude: true,
         deliveryRadius: true,
+        isVerified: true,
+        premiumExpiresAt: true,
         _count: { select: { products: { where: { status: { in: ['PUBLISHED', 'APPROVED'] }, isActive: true } } } },
       } as any,
       orderBy: { rating: 'desc' },
@@ -588,7 +594,8 @@ export async function listShops(districtIdInput?: string, areaId?: string, categ
       distance = calculateDistance(lat!, lng!, point.lat, point.lng);
       inDeliveryRadius = distance <= Number(v.deliveryRadius ?? 5);
     }
-    return { ...v, distance, inDeliveryRadius };
+    const isVerified = Boolean(v.isVerified && (!v.premiumExpiresAt || new Date(v.premiumExpiresAt) > new Date()));
+    return { ...v, isVerified, distance, inDeliveryRadius };
   });
 
   if (gps) {
@@ -617,6 +624,8 @@ export async function getShop(vendorId: string, lat?: number, lng?: number) {
       deliveryRadius: true,
       latitude: true,
       longitude: true,
+      isVerified: true,
+      premiumExpiresAt: true,
       area: { select: { name: true, latitude: true, longitude: true, district: { select: { name: true } } } },
       reviews: { select: { id: true, rating: true, comment: true, createdAt: true, customer: { select: { name: true } } } },
     },
@@ -635,7 +644,8 @@ export async function getShop(vendorId: string, lat?: number, lng?: number) {
     }
   }
 
-  return { ...vendor, distance, inDeliveryRadius };
+  const isVerified = Boolean(vendor.isVerified && (!vendor.premiumExpiresAt || new Date(vendor.premiumExpiresAt) > new Date()));
+  return { ...vendor, isVerified, distance, inDeliveryRadius };
 }
 
 export async function getShopProducts(vendorId: string, categoryId?: string) {
@@ -675,8 +685,10 @@ export async function getShopProducts(vendorId: string, categoryId?: string) {
       name: true,
       mrp: true,
       sellingPrice: true,
+      wholesalePrice: true,
       unit: true,
       weight: true,
+      minOrderQty: true,
       images: { take: 1, select: { url: true } },
       inventory: { select: { stock: true } },
       category: { select: { name: true } },
@@ -694,9 +706,11 @@ export async function getProduct(productId: string, user?: { role: string; sub: 
       description: true,
       brand: true,
       sellingPrice: true,
+      wholesalePrice: true,
       mrp: true,
       unit: true,
       weight: true,
+      minOrderQty: true,
       tags: true,
       status: true,
       vendorId: true,
@@ -705,7 +719,7 @@ export async function getProduct(productId: string, user?: { role: string; sub: 
       inventory: { select: { stock: true } },
       category: { select: { name: true } },
       subCategory: { select: { name: true } },
-      vendor: { select: { id: true, shopName: true, slug: true, phone: true } },
+      vendor: { select: { id: true, shopName: true, slug: true, phone: true, isVerified: true, premiumExpiresAt: true } },
       reviews: { where: { isVisible: true }, take: 10, select: { rating: true, comment: true, createdAt: true, customer: { select: { name: true } } } }
     }
   });
@@ -729,14 +743,17 @@ export async function getProduct(productId: string, user?: { role: string; sub: 
       name: true,
       mrp: true,
       sellingPrice: true,
+      wholesalePrice: true,
       unit: true,
       weight: true,
+      minOrderQty: true,
       images: { take: 1, select: { url: true } },
       vendor: { select: { shopName: true } }
     }
   });
 
-  return { ...product, relatedProducts };
+  const isVerified = Boolean((product.vendor as any)?.isVerified && (!(product.vendor as any)?.premiumExpiresAt || new Date((product.vendor as any).premiumExpiresAt) > new Date()));
+  return { ...product, vendor: { ...product.vendor, isVerified }, relatedProducts };
 }
 
 // ─── Product List ───────────────────────────────────────────────────────────────
@@ -800,12 +817,14 @@ export async function listProducts(categoryId?: string, districtIdInput?: string
         name: true,
         mrp: true,
         sellingPrice: true,
+        wholesalePrice: true,
         unit: true,
         weight: true,
+        minOrderQty: true,
         categoryId: true,
         vendorId: true,
         images: { where: { isPrimary: true }, take: 1, select: { url: true } },
-        vendor: { select: { shopName: true, id: true } },
+        vendor: { select: { shopName: true, id: true, isVerified: true, premiumExpiresAt: true } },
         category: { select: { name: true } },
       },
       orderBy,
@@ -815,14 +834,18 @@ export async function listProducts(categoryId?: string, districtIdInput?: string
     prisma.product.count({ where }),
   ]);
 
-  const products = rawProducts.map((p) => ({
-    ...p,
-    vendor: {
-      ...p.vendor,
-      distance: vendorDistanceMap[p.vendorId],
-      inDeliveryRadius: vendorRadiusMap[p.vendorId] ?? true,
-    },
-  }));
+  const products = rawProducts.map((p) => {
+    const isVerified = Boolean((p.vendor as any)?.isVerified && (!(p.vendor as any)?.premiumExpiresAt || new Date((p.vendor as any).premiumExpiresAt) > new Date()));
+    return {
+      ...p,
+      vendor: {
+        ...p.vendor,
+        isVerified,
+        distance: vendorDistanceMap[p.vendorId],
+        inDeliveryRadius: vendorRadiusMap[p.vendorId] ?? true,
+      },
+    };
+  });
 
   if (hasCoords(lat, lng)) {
     products.sort((a, b) => (a.vendor.distance ?? Infinity) - (b.vendor.distance ?? Infinity));
@@ -877,10 +900,12 @@ export async function search(q: string, districtIdInput?: string, scope?: string
         name: true,
         mrp: true,
         sellingPrice: true,
+        wholesalePrice: true,
         unit: true,
+        minOrderQty: true,
         vendorId: true,
         images: { take: 1, select: { url: true } },
-        vendor: { select: { shopName: true, id: true } }
+        vendor: { select: { shopName: true, id: true, isVerified: true, premiumExpiresAt: true } }
       }
     }),
     scope === 'products' ? [] : prisma.vendor.findMany({ 
@@ -894,6 +919,8 @@ export async function search(q: string, districtIdInput?: string, scope?: string
         latitude: true,
         longitude: true,
         deliveryRadius: true,
+        isVerified: true,
+        premiumExpiresAt: true,
         area: { select: { name: true, latitude: true, longitude: true } }
       }
     }),
@@ -914,8 +941,10 @@ export async function search(q: string, districtIdInput?: string, scope?: string
     } else if (hasCoords(lat, lng)) {
       inDeliveryRadius = false;
     }
+    const isVerified = Boolean(v.isVerified && (!v.premiumExpiresAt || new Date(v.premiumExpiresAt) > new Date()));
     return { 
       id: v.id, shopName: v.shopName, logoUrl: v.logoUrl, rating: v.rating, area: v.area,
+      isVerified,
       distance, 
       inDeliveryRadius 
     };
@@ -925,14 +954,18 @@ export async function search(q: string, districtIdInput?: string, scope?: string
     processedShops.sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
   }
 
-  const products = (productsRaw as any[]).map((p) => ({
-    ...p,
-    vendor: {
-      ...p.vendor,
-      distance: vendorDistanceMap[p.vendorId],
-      inDeliveryRadius: vendorRadiusMap[p.vendorId] ?? true,
-    },
-  }));
+  const products = (productsRaw as any[]).map((p) => {
+    const isVerified = Boolean(p.vendor?.isVerified && (!p.vendor.premiumExpiresAt || new Date(p.vendor.premiumExpiresAt) > new Date()));
+    return {
+      ...p,
+      vendor: {
+        ...p.vendor,
+        isVerified,
+        distance: vendorDistanceMap[p.vendorId],
+        inDeliveryRadius: vendorRadiusMap[p.vendorId] ?? true,
+      },
+    };
+  });
 
   if (hasCoords(lat, lng)) {
     products.sort((a, b) => (a.vendor?.distance ?? Infinity) - (b.vendor?.distance ?? Infinity));
@@ -989,9 +1022,11 @@ export async function getCart(customerId: string) {
           id: true,
           name: true,
           sellingPrice: true,
+          wholesalePrice: true,
           mrp: true,
           unit: true,
           weight: true,
+          minOrderQty: true,
           images: { take: 1, select: { url: true } },
           inventory: { select: { stock: true } }
         }
@@ -1029,24 +1064,30 @@ export async function getCart(customerId: string) {
     summary: { subtotal, discount, deliveryCharge, tax, taxPercent, grandTotal, couponCode: couponPreview?.code ?? null },
   };
 }
-export async function addToCart(customerId: string, productId: string, quantity = 1) {
+export async function addToCart(customerId: string, productId: string, quantity?: number) {
   const product = await prisma.product.findFirst({
     where: { id: productId, status: 'PUBLISHED', isActive: true },
     include: { inventory: true },
   });
   if (!product) throw new NotFoundError('Product not found');
 
+  const moq = product.minOrderQty ?? 1;
   const existing = await prisma.cartItem.findUnique({
     where: { customerId_productId: { customerId, productId } },
   });
-  const nextQty = (existing?.quantity ?? 0) + quantity;
+
+  const addQty = quantity ?? moq;
+  const nextQty = (existing?.quantity ?? 0) + addQty;
+  if (nextQty < moq) {
+    throw new ValidationError(`Minimum order quantity for ${product.name} is ${moq}`);
+  }
   if (!product.inventory || product.inventory.stock < nextQty) {
     throw new ValidationError('Insufficient stock');
   }
 
   return prisma.cartItem.upsert({
     where: { customerId_productId: { customerId, productId } },
-    create: { customerId, productId, vendorId: product.vendorId, quantity },
+    create: { customerId, productId, vendorId: product.vendorId, quantity: nextQty },
     update: { quantity: nextQty },
     include: { product: true },
   });
@@ -1058,6 +1099,11 @@ export async function updateCartItem(customerId: string, productId: string, quan
     return { deleted: true };
   }
   const product = await prisma.product.findFirst({ where: { id: productId }, include: { inventory: true } });
+  if (!product) throw new NotFoundError('Product not found');
+  const moq = product.minOrderQty ?? 1;
+  if (quantity < moq) {
+    throw new ValidationError(`Minimum order quantity for ${product.name} is ${moq}`);
+  }
   if (!product?.inventory || product.inventory.stock < quantity) throw new ValidationError('Insufficient stock');
   return prisma.cartItem.update({ where: { customerId_productId: { customerId, productId } }, data: { quantity } });
 }
@@ -1098,6 +1144,10 @@ export async function checkout(customerId: string, addressId: string, paymentMet
   for (const item of cartItems) {
     if (!item.product.isActive || item.product.status !== 'PUBLISHED') {
       throw new ValidationError(`${item.product.name} is no longer available`);
+    }
+    const moq = item.product.minOrderQty ?? 1;
+    if (item.quantity < moq) {
+      throw new ValidationError(`Minimum order quantity for ${item.product.name} is ${moq}`);
     }
     if (!item.product.inventory || item.product.inventory.stock < item.quantity) {
       throw new ValidationError(`Insufficient stock for ${item.product.name}`);

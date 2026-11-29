@@ -12,6 +12,7 @@ import { productApprovalAdminRoutes, offerApprovalAdminRoutes } from './product-
 import { settlementAdminRoutes } from './settlements/settlement.routes.js';
 import { auditAdminRoutes } from './audit/audit.routes.js';
 import { staffAdminRoutes } from './staffs/staff.routes.js';
+import { verificationAdminRoutes } from './verifications/verification.routes.js';
 
 import { dashboardRoutes } from './dashboard/dashboard.routes.js';
 
@@ -26,6 +27,7 @@ adminRoutes.use('/categories', categoryRoutes);
 adminRoutes.use('/subcategories', categoryRoutes);
 adminRoutes.use('/vendors', vendorAdminRoutes);
 adminRoutes.use('/staffs', staffAdminRoutes);
+adminRoutes.use('/verifications', verificationAdminRoutes);
 adminRoutes.use('/settings', settingsRoutes);
 adminRoutes.use('/', marketingRoutes);
 adminRoutes.use('/analytics', analyticsRoutes);
