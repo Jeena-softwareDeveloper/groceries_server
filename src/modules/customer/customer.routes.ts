@@ -45,22 +45,26 @@ customerRoutes.post('/location', async (req, res, next) => {
 });
 customerRoutes.post('/push-token', async (req, res, next) => {
   try {
-    const { token, deviceId } = req.body;
-    if (!token) {
-      res.status(400).json({ success: false, error: { code: 'BAD_REQUEST', message: 'token is required' }, data: null });
+    const { token, fcmToken, deviceId } = req.body;
+    if (!token && !fcmToken) {
+      res.status(400).json({ success: false, error: { code: 'BAD_REQUEST', message: 'token or fcmToken is required' }, data: null });
       return;
     }
     const customerId = req.user?.role === 'CUSTOMER' ? req.user.sub : undefined;
+    const tokenUpdate: Record<string, string> = {};
+    if (token) tokenUpdate.pushToken = token;
+    if (fcmToken) tokenUpdate.fcmToken = fcmToken;
+
     if (customerId) {
-      await (prisma as any).customer.update({
+      await prisma.customer.update({
         where: { id: customerId },
-        data: { pushToken: token },
+        data: tokenUpdate,
       }).catch(() => {});
     }
     if (deviceId) {
-      await (prisma as any).deviceLocation.updateMany({
+      await prisma.deviceLocation.updateMany({
         where: { deviceId },
-        data: { pushToken: token },
+        data: tokenUpdate,
       }).catch(() => {});
     }
     sendSuccess(res, { registered: true });
@@ -337,6 +341,18 @@ customerRoutes.get('/notifications', ...auth, async (req, res, next) => {
 customerRoutes.patch('/notifications/:id/read', ...auth, async (req, res, next) => {
   try { await svc.markNotificationRead(req.user!.sub, paramId(req)); sendSuccess(res, { read: true }); } catch (e) { next(e); }
 });
+customerRoutes.post('/notifications/test', ...auth, async (req, res, next) => {
+  try {
+    const { sendNotification } = await import('../notification/notification.service.js');
+    const notif = await sendNotification({
+      customerId: req.user!.sub,
+      type: 'TEST_PUSH',
+      title: '🔔 Test Notification',
+      body: 'Notifications are working on your device!',
+    });
+    sendSuccess(res, notif);
+  } catch (e) { next(e); }
+});
 customerRoutes.get('/wallet', ...auth, async (req, res, next) => {
   try { sendSuccess(res, await svc.getWallet(req.user!.sub)); } catch (e) { next(e); }
 });
@@ -357,6 +373,19 @@ customerRoutes.post('/search/recent', ...auth, async (req, res, next) => {
 });
 customerRoutes.delete('/search/recent', ...auth, async (req, res, next) => {
   try { await svc.clearRecentSearches(req.user!.sub); sendSuccess(res, { cleared: true }); } catch (e) { next(e); }
+});
+
+// Bulk Enquiries / Quotes (IndiaMART Style)
+customerRoutes.post('/enquiries', async (req, res, next) => {
+  try {
+    const customerId = req.user?.role === 'CUSTOMER' ? req.user.sub : undefined;
+    sendSuccess(res, await svc.createBulkEnquiry(customerId, req.body), 201);
+  } catch (e) { next(e); }
+});
+customerRoutes.get('/enquiries', ...auth, async (req, res, next) => {
+  try {
+    sendSuccess(res, await svc.listCustomerEnquiries(req.user!.sub));
+  } catch (e) { next(e); }
 });
 
 // Vendor onboarding request

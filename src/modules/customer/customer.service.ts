@@ -3,7 +3,7 @@ import { cacheGet, cacheSet, cacheDel, cacheDelPattern } from '../../lib/redis.j
 import { NotFoundError, ValidationError, ForbiddenError } from '../../utils/errors.js';
 import { env } from '../../config/env.js';
 import { randomBytes } from 'crypto';
-import { notifyNewOrderPlaced } from '../notification/notification.service.js';
+import { notifyNewOrderPlaced, sendNotification } from '../notification/notification.service.js';
 
 const memCartCoupons = new Map<string, string>();
 
@@ -689,6 +689,7 @@ export async function getShopProducts(vendorId: string, categoryId?: string) {
       unit: true,
       weight: true,
       minOrderQty: true,
+      orderMode: true,
       images: { take: 1, select: { url: true } },
       inventory: { select: { stock: true } },
       category: { select: { name: true } },
@@ -711,6 +712,7 @@ export async function getProduct(productId: string, user?: { role: string; sub: 
       unit: true,
       weight: true,
       minOrderQty: true,
+      orderMode: true,
       tags: true,
       status: true,
       vendorId: true,
@@ -747,6 +749,7 @@ export async function getProduct(productId: string, user?: { role: string; sub: 
       unit: true,
       weight: true,
       minOrderQty: true,
+      orderMode: true,
       images: { take: 1, select: { url: true } },
       vendor: { select: { shopName: true } }
     }
@@ -821,6 +824,7 @@ export async function listProducts(categoryId?: string, districtIdInput?: string
         unit: true,
         weight: true,
         minOrderQty: true,
+        orderMode: true,
         categoryId: true,
         vendorId: true,
         images: { where: { isPrimary: true }, take: 1, select: { url: true } },
@@ -903,6 +907,7 @@ export async function search(q: string, districtIdInput?: string, scope?: string
         wholesalePrice: true,
         unit: true,
         minOrderQty: true,
+        orderMode: true,
         vendorId: true,
         images: { take: 1, select: { url: true } },
         vendor: { select: { shopName: true, id: true, isVerified: true, premiumExpiresAt: true } }
@@ -1070,6 +1075,9 @@ export async function addToCart(customerId: string, productId: string, quantity?
     include: { inventory: true },
   });
   if (!product) throw new NotFoundError('Product not found');
+  if (product.orderMode === 'ENQUIRY_ONLY') {
+    throw new ValidationError('This product accepts bulk quote enquiries only. Tap Get Best Price.');
+  }
 
   const moq = product.minOrderQty ?? 1;
   const existing = await prisma.cartItem.findUnique({
@@ -1511,6 +1519,154 @@ export async function createReview(customerId: string, orderId: string, rating: 
   const existing = await prisma.review.findFirst({ where: { orderId, customerId } });
   if (existing) throw new ValidationError('Already reviewed');
   return prisma.review.create({ data: { customerId, orderId, rating, comment, productId, vendorId: order.vendorId } });
+}
+
+// ─── Bulk Enquiries / Quotes (IndiaMART Style) ─────────────────────────────────
+
+export async function createBulkEnquiry(
+  customerId: string | undefined,
+  data: {
+    vendorId?: string;
+    productId?: string;
+    fromCart?: boolean;
+    buyerName?: string;
+    buyerPhone?: string;
+    quantity?: number;
+    unit?: string;
+    expectedPrice?: number | null;
+    message?: string;
+  },
+) {
+  let buyerName = (data.buyerName || '').trim();
+  let buyerPhone = (data.buyerPhone || '').trim();
+
+  if (customerId && (!buyerName || !buyerPhone)) {
+    const cust = await prisma.customer.findUnique({
+      where: { id: customerId },
+      select: { name: true, phone: true },
+    });
+    if (!buyerName) buyerName = cust?.name || `Buyer ${cust?.phone || ''}`.trim();
+    if (!buyerPhone) buyerPhone = cust?.phone || '';
+  }
+
+  if (!buyerPhone || buyerPhone.length < 10) {
+    throw new ValidationError('Valid buyer phone number is required');
+  }
+  if (!buyerName) buyerName = `Buyer (${buyerPhone})`;
+
+  // Case 1: Bulk Quote Request from Cart (groups items per vendor)
+  if (data.fromCart) {
+    if (!customerId) throw new ValidationError('Please login to send cart quote');
+    const cartItems = await prisma.cartItem.findMany({
+      where: { customerId, ...(data.vendorId ? { vendorId: data.vendorId } : {}) },
+      include: {
+        product: { select: { id: true, name: true, unit: true, sellingPrice: true, wholesalePrice: true } },
+        vendor: { select: { id: true, shopName: true } },
+      },
+    });
+    if (cartItems.length === 0) throw new ValidationError('Your cart is empty');
+
+    const byVendor: Record<string, typeof cartItems> = {};
+    for (const ci of cartItems) {
+      (byVendor[ci.vendorId] ??= []).push(ci);
+    }
+
+    const createdEnquiries = [];
+    for (const [vId, vItems] of Object.entries(byVendor)) {
+      const totalQty = vItems.reduce((sum, i) => sum + i.quantity, 0);
+      const itemsJson = vItems.map((i) => ({
+        productId: i.productId,
+        name: i.product.name,
+        quantity: i.quantity,
+        unit: i.product.unit,
+        price: Number(i.product.sellingPrice),
+      }));
+      const itemSummary = vItems.map((i) => `${i.product.name} (${i.quantity} ${i.product.unit})`).join(', ');
+      const enq = await prisma.bulkEnquiry.create({
+        data: {
+          customerId,
+          vendorId: vId,
+          productId: vItems.length === 1 ? vItems[0].productId : null,
+          buyerName,
+          buyerPhone,
+          quantity: totalQty,
+          unit: 'items',
+          expectedPrice: data.expectedPrice ?? null,
+          message: data.message?.trim() || `Cart Bulk Quote Request: ${itemSummary}`,
+          items: itemsJson as any,
+          status: 'NEW',
+        },
+      });
+      createdEnquiries.push(enq);
+
+      sendNotification({
+        vendorId: vId,
+        type: 'NEW_ENQUIRY',
+        title: '📩 New Bulk Quote Request!',
+        body: `${buyerName} (${buyerPhone}) requested a bulk quote for ${vItems.length} item(s): ${itemSummary}`,
+        data: { enquiryId: enq.id },
+      }).catch(() => {});
+    }
+
+    return createdEnquiries.length === 1 ? createdEnquiries[0] : createdEnquiries;
+  }
+
+  // Case 2: Single Product / Vendor Direct Enquiry ("Get Best Price")
+  let resolvedVendorId = data.vendorId;
+  let productName = '';
+  let resolvedUnit = data.unit || 'units';
+
+  if (data.productId) {
+    const product = await prisma.product.findUnique({
+      where: { id: data.productId },
+      select: { id: true, name: true, vendorId: true, unit: true },
+    });
+    if (!product) throw new NotFoundError('Product not found');
+    resolvedVendorId = product.vendorId;
+    productName = product.name;
+    resolvedUnit = data.unit || product.unit || 'units';
+  }
+
+  if (!resolvedVendorId) throw new ValidationError('vendorId or productId is required');
+
+  const qty = Math.max(1, Number(data.quantity) || 1);
+  const enq = await prisma.bulkEnquiry.create({
+    data: {
+      customerId: customerId || null,
+      vendorId: resolvedVendorId,
+      productId: data.productId || null,
+      buyerName,
+      buyerPhone,
+      quantity: qty,
+      unit: resolvedUnit,
+      expectedPrice: data.expectedPrice != null && !isNaN(Number(data.expectedPrice)) ? Number(data.expectedPrice) : null,
+      message: data.message?.trim() || null,
+      status: 'NEW',
+    },
+  });
+
+  const itemDesc = productName ? `${qty} ${resolvedUnit} of ${productName}` : `bulk order (${qty} ${resolvedUnit})`;
+  sendNotification({
+    vendorId: resolvedVendorId,
+    type: 'NEW_ENQUIRY',
+    title: '📩 New Bulk Enquiry (Lead)!',
+    body: `${buyerName} (${buyerPhone}) asked for Best Price on ${itemDesc}`,
+    data: { enquiryId: enq.id, productId: data.productId },
+  }).catch(() => {});
+
+  return enq;
+}
+
+export async function listCustomerEnquiries(customerId: string) {
+  return prisma.bulkEnquiry.findMany({
+    where: { customerId },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+    include: {
+      vendor: { select: { id: true, shopName: true, phone: true, isVerified: true } },
+      product: { select: { id: true, name: true, unit: true, sellingPrice: true, images: { take: 1, select: { url: true } } } },
+    },
+  });
 }
 
 // ─── Notifications ─────────────────────────────────────────────────────────────

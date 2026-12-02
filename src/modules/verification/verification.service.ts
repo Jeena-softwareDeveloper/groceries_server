@@ -2,6 +2,7 @@ import { prisma } from '../../lib/prisma.js';
 import { NotFoundError, ValidationError } from '../../utils/errors.js';
 import { getSettings } from '../admin/settings/settings.service.js';
 import { cacheDelPattern } from '../../lib/redis.js';
+import { sendNotification } from '../notification/notification.service.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -268,21 +269,19 @@ export async function approveVerificationRequest(requestId: string, adminId: str
       },
     });
 
-    // 3. Notify Vendor
-    const expDateStr = expiresAt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-    await tx.notification.create({
-      data: {
-        vendorId: request.vendorId,
-        type: 'PREMIUM_APPROVED',
-        title: '🌟 Premium Blue Tick Activated!',
-        body: `Congratulations! Your payment for ${request.planName} (₹${request.amount}) has been verified. Your Blue Tick badge is now active until ${expDateStr}.`,
-        data: { requestId: request.id, expiresAt: expiresAt.toISOString() },
-      },
-    });
-
     return updatedRequest;
   }).then(async (res) => {
     await cacheDelPattern('home:feed:*');
+    const expDateStr = res.expiresAt
+      ? res.expiresAt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+      : '';
+    sendNotification({
+      vendorId: res.vendorId,
+      type: 'PREMIUM_APPROVED',
+      title: '🌟 Premium Blue Tick Activated!',
+      body: `Congratulations! Your payment for ${res.planName} (₹${res.amount}) has been verified. Your Blue Tick badge is now active until ${expDateStr}.`,
+      data: { requestId: res.id, expiresAt: res.expiresAt?.toISOString() },
+    }).catch(() => {});
     return res;
   });
 }
@@ -303,16 +302,14 @@ export async function rejectVerificationRequest(requestId: string, adminId: stri
     },
   });
 
-  // Notify Vendor
-  await prisma.notification.create({
-    data: {
-      vendorId: request.vendorId,
-      type: 'PREMIUM_REJECTED',
-      title: '❌ Verification Payment Rejected',
-      body: `Your payment verification was rejected. Reason: ${reason}. Please re-check UTR and submit again.`,
-      data: { requestId: request.id, reason },
-    },
-  });
+  // Notify Vendor (In-App + Push)
+  sendNotification({
+    vendorId: request.vendorId,
+    type: 'PREMIUM_REJECTED',
+    title: '❌ Verification Payment Rejected',
+    body: `Your payment verification was rejected. Reason: ${reason}. Please re-check UTR and submit again.`,
+    data: { requestId: request.id, reason },
+  }).catch(() => {});
 
   return updated;
 }

@@ -3,8 +3,8 @@ generator client {
 }
 
 datasource db {
-  provider = "sqlite"
-  // provider = "postgresql"
+ // provider = "sqlite"
+ provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -102,6 +102,7 @@ model Vendor {
   staffId           String?
   referredByStaff   Staff?        @relation("StaffReferredVendors", fields: [staffId], references: [id], onDelete: SetNull)
   pushToken         String?
+  fcmToken          String?
   isVerified        Boolean      @default(false)
   premiumExpiresAt  DateTime?
   premiumPlanId     String?
@@ -124,6 +125,7 @@ model Vendor {
   wallet             VendorWallet?
   walletTransactions VendorWalletTransaction[]
   verificationRequests VendorVerificationRequest[]
+  enquiries            BulkEnquiry[]
 
   @@index([areaId])
   @@index([districtId])
@@ -231,6 +233,7 @@ model Product {
   weight          String?
   weightGrams     Float?
   minOrderQty     Int           @default(1)
+  orderMode       String        @default("DIRECT") // DIRECT | ENQUIRY_ONLY | BOTH
   hsnCode         String?
   taxPct          Decimal       @default(0)
   commissionPct   Decimal       @default(5)
@@ -253,6 +256,7 @@ model Product {
   wishlists   Wishlist[]
   reviews     Review[]
   approvals   ProductApproval[]
+  enquiries   BulkEnquiry[]
 
   @@unique([vendorId, slug])
   @@index([vendorId])
@@ -319,6 +323,7 @@ model Customer {
   currentLongitude Float?
   currentLocation  String?
   pushToken        String?
+  fcmToken         String?
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
@@ -335,6 +340,7 @@ model Customer {
   supportTickets  SupportTicket[]
   vendorRequests  VendorRequest[]
   deviceLocations DeviceLocation[]
+  enquiries       BulkEnquiry[]
 
   staffId         String?
   referredByStaff Staff?           @relation("StaffReferredCustomers", fields: [staffId], references: [id])
@@ -352,6 +358,7 @@ model DeviceLocation {
   districtId  String?
   areaId      String?
   pushToken   String?
+  fcmToken    String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
@@ -929,6 +936,33 @@ model VendorVerificationRequest {
 
   @@index([vendorId])
   @@index([status])
+  @@index([createdAt])
+}
+
+model BulkEnquiry {
+  id            String    @id @default(cuid())
+  customerId    String?
+  vendorId      String
+  productId     String?
+  buyerName     String
+  buyerPhone    String
+  quantity      Int       @default(1)
+  unit          String?
+  expectedPrice Decimal?
+  message       String?
+  items         Json?
+  status        String    @default("NEW") // NEW | CONTACTED | QUOTED | CLOSED
+  quotedPrice   Decimal?
+  vendorReply   String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  vendor   Vendor    @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  product  Product?  @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@index([vendorId, status])
+  @@index([customerId])
   @@index([createdAt])
 }
 

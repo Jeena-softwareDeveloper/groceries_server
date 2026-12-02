@@ -1,6 +1,7 @@
 import { prisma } from '../../lib/prisma.js';
 import { AppError, NotFoundError } from '../../utils/errors.js';
 import bcrypt from 'bcryptjs';
+import { sendNotification } from '../notification/notification.service.js';
 
 type VendorRequestStatus = 'DRAFT' | 'PENDING' | 'MORE_INFO_REQUIRED' | 'APPROVED' | 'REJECTED';
 
@@ -345,14 +346,12 @@ export async function approveRequest(id: string, adminId: string) {
   }
 
   // Notify the customer — never persist plaintext passwords in notifications
-  await prisma.notification.create({
-    data: {
-      customerId: req.customerId,
-      type: 'VENDOR_APPROVED',
-      title: 'Vendor Application Approved!',
-      body: `Congratulations! Your shop "${req.shopName}" has been approved. Use your registered email to log in to the Vendor Panel. Check your email/SMS for temporary login details.`,
-      data: { vendorId: vendor.id },
-    },
+  sendNotification({
+    customerId: req.customerId,
+    type: 'VENDOR_APPROVED',
+    title: '🎉 Vendor Application Approved!',
+    body: `Congratulations! Your shop "${req.shopName}" has been approved. Switch to Seller Mode to manage your store!`,
+    data: { vendorId: vendor.id },
   }).catch(e => console.error('Notification create failed (non-critical):', e));
 
   // tempPassword returned only to admin API response (send via secure channel once)
@@ -368,15 +367,13 @@ export async function rejectRequest(id: string, adminId: string, reason: string)
     where: { id },
     data: { status: 'REJECTED', rejectionReason: reason, reviewedBy: adminId, reviewedAt: new Date() },
   });
-  await prisma.notification.create({
-    data: {
-      customerId: req.customerId,
-      type: 'VENDOR_REJECTED',
-      title: 'Vendor Application Update',
-      body: `Your vendor application for "${req.shopName}" was not approved. Reason: ${reason}`,
-      data: { requestId: id },
-    },
-  });
+  sendNotification({
+    customerId: req.customerId,
+    type: 'VENDOR_REJECTED',
+    title: 'Vendor Application Update',
+    body: `Your vendor application for "${req.shopName}" was not approved. Reason: ${reason}`,
+    data: { requestId: id },
+  }).catch(() => {});
   return updated;
 }
 
@@ -387,15 +384,13 @@ export async function requestMoreInfo(id: string, adminId: string, remarks: stri
     where: { id },
     data: { status: 'MORE_INFO_REQUIRED', adminRemarks: remarks, reviewedBy: adminId, reviewedAt: new Date() },
   });
-  await prisma.notification.create({
-    data: {
-      customerId: req.customerId,
-      type: 'VENDOR_MORE_INFO',
-      title: 'Action Required — Vendor Application',
-      body: `More information is needed for your vendor application. Admin note: ${remarks}`,
-      data: { requestId: id },
-    },
-  });
+  sendNotification({
+    customerId: req.customerId,
+    type: 'VENDOR_MORE_INFO',
+    title: 'Action Required — Vendor Application',
+    body: `More information is needed for your vendor application. Admin note: ${remarks}`,
+    data: { requestId: id },
+  }).catch(() => {});
   return updated;
 }
 

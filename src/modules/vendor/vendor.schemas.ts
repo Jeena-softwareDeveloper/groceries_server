@@ -35,6 +35,7 @@ export const productSchema = z.object({
   weightGrams: z.number().min(0).optional().nullable(),
   minOrderQty: z.number().int().min(1, 'MOQ must be at least 1').optional(),
   moq: z.number().int().min(1).optional(),
+  orderMode: z.enum(['DIRECT', 'ENQUIRY_ONLY', 'BOTH']).optional(),
   hsnCode: z.string().optional().nullable(),
   tags: z.string().optional().nullable(),
   stock: z.number().int().min(0).optional(),

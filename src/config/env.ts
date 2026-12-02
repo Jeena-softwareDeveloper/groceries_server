@@ -41,6 +41,8 @@ const envSchema = z.object({
   PLAY_STORE_URL: z.string().optional(),
   // Image hosting
   IMAGE_BASE_URL: z.string().default('https://api.alltimemarket.in/uploads'),
+  // Firebase Service Account (Base64 JSON) for direct FCM HTTP v1 push
+  FIREBASE_SERVICE_ACCOUNT_BASE64: z.string().optional(),
 });
 
 

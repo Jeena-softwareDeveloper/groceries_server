@@ -137,16 +137,63 @@ vendorRoutes.post('/notifications/read-all', async (req, res, next) => {
 
 vendorRoutes.post('/push-token', async (req, res, next) => {
   try {
-    const { token } = req.body;
-    if (!token) {
-      res.status(400).json({ success: false, error: { code: 'BAD_REQUEST', message: 'token is required' }, data: null });
+    const { token, fcmToken } = req.body;
+    if (!token && !fcmToken) {
+      res.status(400).json({ success: false, error: { code: 'BAD_REQUEST', message: 'token or fcmToken is required' }, data: null });
       return;
     }
-    await (prisma as any).vendor.update({
+    const tokenUpdate: Record<string, string> = {};
+    if (token) tokenUpdate.pushToken = token;
+    if (fcmToken) tokenUpdate.fcmToken = fcmToken;
+
+    await prisma.vendor.update({
       where: { id: req.user!.sub },
-      data: { pushToken: token },
+      data: tokenUpdate,
     }).catch(() => {});
     sendSuccess(res, { registered: true });
+  } catch (e) { next(e); }
+});
+vendorRoutes.post('/notifications/test', async (req, res, next) => {
+  try {
+    const { sendNotification } = await import('../notification/notification.service.js');
+    const notif = await sendNotification({
+      vendorId: req.user!.sub,
+      type: 'TEST_PUSH',
+      title: '🔔 Vendor Test Notification',
+      body: 'Vendor push notifications are working!',
+    });
+    sendSuccess(res, notif);
+  } catch (e) { next(e); }
+});
+
+// ─── Bulk Enquiries / Buyer Leads ─────────────────────────────────────────────
+vendorRoutes.get('/enquiries', async (req, res, next) => {
+  try {
+    const r = await svc.listVendorEnquiries(
+      req.user!.sub,
+      req.query.status as string | undefined,
+      Number(req.query.page) || 1,
+      Number(req.query.limit) || 30,
+    );
+    sendSuccess(res, r);
+  } catch (e) { next(e); }
+});
+
+vendorRoutes.patch('/enquiries/:id', async (req, res, next) => {
+  try {
+    const { status, quotedPrice, vendorReply } = req.body as {
+      status?: string;
+      quotedPrice?: number | null;
+      vendorReply?: string | null;
+    };
+    sendSuccess(
+      res,
+      await svc.updateVendorEnquiry(req.user!.sub, paramId(req), {
+        status,
+        quotedPrice: quotedPrice !== undefined && quotedPrice !== null && quotedPrice !== ('' as any) ? Number(quotedPrice) : quotedPrice,
+        vendorReply,
+      }),
+    );
   } catch (e) { next(e); }
 });
 

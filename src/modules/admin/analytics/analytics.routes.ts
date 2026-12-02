@@ -3,7 +3,7 @@ import { prisma } from '../../../lib/prisma.js';
 import { sendSuccess } from '../../../utils/response.js';
 import { paramId } from '../../../utils/params.js';
 import { NotFoundError } from '../../../utils/errors.js';
-import { sendExpoPushNotifications } from '../../notification/notification.service.js';
+import { dispatchPushToRecipients } from '../../notification/notification.service.js';
 import type { Request, Response, NextFunction } from 'express';
 
 const isPg = process.env.DATABASE_URL?.startsWith('postgres');
@@ -254,19 +254,16 @@ notificationsAdminRoutes.post('/broadcast', async (req, res, next) => {
       })),
     });
 
-    // Also dispatch real push notification to all devices with push tokens
-    const tokens: string[] = [];
-    const [custWithTokens, devWithTokens] = await Promise.all([
-      (prisma as any).customer.findMany({ where: { pushToken: { not: null }, isBlocked: false }, select: { pushToken: true }, take: 1000 }),
-      (prisma as any).deviceLocation.findMany({ where: { pushToken: { not: null } }, select: { pushToken: true }, take: 1000 }),
+    // Also dispatch real push notification to all devices with push/FCM tokens
+    const [custWithTokens, devWithTokens, vendorWithTokens] = await Promise.all([
+      prisma.customer.findMany({ where: { OR: [{ pushToken: { not: null } }, { fcmToken: { not: null } }], isBlocked: false }, select: { pushToken: true, fcmToken: true }, take: 1000 }),
+      prisma.deviceLocation.findMany({ where: { OR: [{ pushToken: { not: null } }, { fcmToken: { not: null } }] }, select: { pushToken: true, fcmToken: true }, take: 1000 }),
+      prisma.vendor.findMany({ where: { OR: [{ pushToken: { not: null } }, { fcmToken: { not: null } }], status: 'APPROVED' }, select: { pushToken: true, fcmToken: true }, take: 1000 }),
     ]);
-    for (const c of custWithTokens) if (c.pushToken) tokens.push(c.pushToken);
-    for (const d of devWithTokens) if (d.pushToken) tokens.push(d.pushToken);
-    if (tokens.length > 0) {
-      sendExpoPushNotifications(tokens, title, body, { type: 'BROADCAST' }).catch(() => {});
-    }
+    const targets = [...custWithTokens, ...devWithTokens, ...vendorWithTokens];
+    const pushCount = await dispatchPushToRecipients(targets, title, body, { type: 'BROADCAST' }).catch(() => 0);
 
-    sendSuccess(res, { sent: customers.length, pushCount: tokens.length });
+    sendSuccess(res, { sent: customers.length, pushCount });
   } catch (e) { next(e); }
 });
 

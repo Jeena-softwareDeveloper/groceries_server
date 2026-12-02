@@ -1,7 +1,7 @@
 import { prisma } from '../../lib/prisma.js';
 import { cacheDel, cacheDelPattern } from '../../lib/redis.js';
 import { ForbiddenError, NotFoundError, ValidationError } from '../../utils/errors.js';
-import { notifyOrderStatusChanged } from '../notification/notification.service.js';
+import { notifyOrderStatusChanged, sendNotification } from '../notification/notification.service.js';
 
 const isPg = process.env.DATABASE_URL?.startsWith('postgres');
 const modeObj: any = isPg ? { mode: 'insensitive' } : {};
@@ -189,7 +189,7 @@ export async function listVendorProducts(vendorId: string, page = 1, limit = 20,
 }
 
 export async function createProduct(vendorId: string, data: ProductInput) {
-  const { categoryId, subCategoryId, name, description, brand, mrp, sellingPrice, wholesalePrice, unit, weight, tags, stock, images, minOrderQty, moq } = data;
+  const { categoryId, subCategoryId, name, description, brand, mrp, sellingPrice, wholesalePrice, unit, weight, tags, stock, images, minOrderQty, moq, orderMode } = data;
   if (!images || images.length === 0) {
     throw new ValidationError('At least one product photo is required');
   }
@@ -216,6 +216,7 @@ export async function createProduct(vendorId: string, data: ProductInput) {
       wholesalePrice: wholesalePrice != null ? wholesalePrice : sellingPrice,
       unit, 
       minOrderQty: resolvedMoq,
+      orderMode: orderMode || 'DIRECT',
       weight: weight || null,
       status: 'PENDING_REVIEW',
       tags: Array.isArray(tags) ? tags.join(',') : (typeof tags === 'string' ? tags : null),
@@ -738,21 +739,17 @@ export async function approveProductApproval(approvalId: string, adminId: string
     });
 
     await tx.product.update({ where: { id: approval.productId }, data: { status: 'PUBLISHED' } });
-    
-    // Notify vendor
-    await tx.notification.create({
-      data: {
-        vendorId: approval.vendorId,
-        type: 'PRODUCT_APPROVED',
-        title: '✅ Product Approved',
-        body: 'Your product has been approved and is now visible to customers.',
-        data: { productId: approval.productId },
-      },
-    });
-    
+
     return updatedApproval;
   }).then(async (res) => {
     await cacheDelPattern('home:feed:*');
+    sendNotification({
+      vendorId: res.vendorId,
+      type: 'PRODUCT_APPROVED',
+      title: '✅ Product Approved',
+      body: 'Your product has been approved and is now visible to customers.',
+      data: { productId: res.productId },
+    }).catch(() => {});
     return res;
   });
 }
@@ -769,17 +766,16 @@ export async function rejectProductApproval(approvalId: string, adminId: string,
 
     await tx.product.update({ where: { id: approval.productId }, data: { status: 'REJECTED' } });
 
-    await tx.notification.create({
-      data: {
-        vendorId: approval.vendorId,
-        type: 'PRODUCT_REJECTED',
-        title: '❌ Product Rejected',
-        body: `Your product was rejected. Reason: ${reason}`,
-        data: { productId: approval.productId },
-      },
-    });
-
     return updatedApproval;
+  }).then((res) => {
+    sendNotification({
+      vendorId: res.vendorId,
+      type: 'PRODUCT_REJECTED',
+      title: '❌ Product Rejected',
+      body: `Your product was rejected. Reason: ${reason}`,
+      data: { productId: res.productId },
+    }).catch(() => {});
+    return res;
   });
 }
 
@@ -794,15 +790,13 @@ export async function requestProductChanges(approvalId: string, adminId: string,
 
   await prisma.product.update({ where: { id: approval.productId }, data: { status: 'DRAFT' } });
 
-  await prisma.notification.create({
-    data: {
-      vendorId: approval.vendorId,
-      type: 'PRODUCT_CHANGES_REQUESTED',
-      title: '✏️ Changes Requested for Your Product',
-      body: `Admin has requested changes: ${notes}`,
-      data: { productId: approval.productId },
-    },
-  });
+  sendNotification({
+    vendorId: approval.vendorId,
+    type: 'PRODUCT_CHANGES_REQUESTED',
+    title: '✏️ Changes Requested for Your Product',
+    body: `Admin has requested changes: ${notes}`,
+    data: { productId: approval.productId },
+  }).catch(() => {});
 
   return approval;
 }
@@ -830,6 +824,75 @@ export async function approveOffer(offerId: string) {
 
 export async function rejectOffer(offerId: string, reason: string) {
   return prisma.offer.update({ where: { id: offerId }, data: { approvalStatus: 'REJECTED', isActive: false } });
+}
+
+// ─── Buyer Enquiries / Leads (IndiaMART Style) ────────────────────────────────
+
+export async function listVendorEnquiries(vendorId: string, status?: string, page = 1, limit = 30) {
+  const skip = (page - 1) * limit;
+  const where: any = { vendorId, ...(status ? { status } : {}) };
+  const [items, total, newCount] = await Promise.all([
+    prisma.bulkEnquiry.findMany({
+      where,
+      skip,
+      take: limit,
+      orderBy: { createdAt: 'desc' },
+      include: {
+        product: {
+          select: { id: true, name: true, unit: true, sellingPrice: true, images: { take: 1, select: { url: true } } },
+        },
+        customer: { select: { id: true, name: true, phone: true } },
+      },
+    }),
+    prisma.bulkEnquiry.count({ where }),
+    prisma.bulkEnquiry.count({ where: { vendorId, status: 'NEW' } }),
+  ]);
+  return { items, total, newCount, page, limit };
+}
+
+export async function updateVendorEnquiry(
+  vendorId: string,
+  enquiryId: string,
+  data: { status?: string; quotedPrice?: number | null; vendorReply?: string | null },
+) {
+  const enquiry = await prisma.bulkEnquiry.findFirst({
+    where: { id: enquiryId, vendorId },
+    include: {
+      vendor: { select: { shopName: true } },
+      product: { select: { name: true } },
+    },
+  });
+  if (!enquiry) throw new NotFoundError('Enquiry not found');
+
+  const updated = await prisma.bulkEnquiry.update({
+    where: { id: enquiryId },
+    data: {
+      ...(data.status ? { status: data.status } : {}),
+      ...(data.quotedPrice !== undefined ? { quotedPrice: data.quotedPrice } : {}),
+      ...(data.vendorReply !== undefined ? { vendorReply: data.vendorReply } : {}),
+    },
+    include: {
+      product: {
+        select: { id: true, name: true, unit: true, sellingPrice: true, images: { take: 1, select: { url: true } } },
+      },
+      customer: { select: { id: true, name: true, phone: true } },
+    },
+  });
+
+  if (enquiry.customerId && (data.status === 'QUOTED' || data.vendorReply || data.quotedPrice != null)) {
+    const productLabel = enquiry.product?.name || 'your bulk enquiry';
+    const quotePart = data.quotedPrice != null ? ` Quote: ₹${Number(data.quotedPrice).toFixed(0)}.` : '';
+    const replyPart = data.vendorReply ? ` "${data.vendorReply}"` : '';
+    sendNotification({
+      customerId: enquiry.customerId,
+      type: 'ENQUIRY_QUOTED',
+      title: `💬 Quote from ${enquiry.vendor.shopName}`,
+      body: `Reply for ${productLabel}:${quotePart}${replyPart}`,
+      data: { enquiryId: enquiry.id, productId: enquiry.productId, vendorId },
+    }).catch(() => {});
+  }
+
+  return updated;
 }
 
 // ─── Cache ─────────────────────────────────────────────────────────────────────
