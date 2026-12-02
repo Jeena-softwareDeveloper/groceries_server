@@ -751,12 +751,24 @@ export async function getProduct(productId: string, user?: { role: string; sub: 
       minOrderQty: true,
       orderMode: true,
       images: { take: 1, select: { url: true } },
-      vendor: { select: { shopName: true } }
+      vendor: { select: { shopName: true, isVerified: true, premiumExpiresAt: true } }
     }
   });
 
   const isVerified = Boolean((product.vendor as any)?.isVerified && (!(product.vendor as any)?.premiumExpiresAt || new Date((product.vendor as any).premiumExpiresAt) > new Date()));
-  return { ...product, vendor: { ...product.vendor, isVerified }, relatedProducts };
+  const mappedRelated = relatedProducts.map((rp: any) => ({
+    ...rp,
+    vendor: rp.vendor
+      ? {
+          ...rp.vendor,
+          isVerified: Boolean(
+            rp.vendor.isVerified &&
+              (!rp.vendor.premiumExpiresAt || new Date(rp.vendor.premiumExpiresAt) > new Date())
+          ),
+        }
+      : rp.vendor,
+  }));
+  return { ...product, vendor: { ...product.vendor, isVerified }, relatedProducts: mappedRelated };
 }
 
 // ─── Product List ───────────────────────────────────────────────────────────────
@@ -1021,7 +1033,7 @@ export async function getCart(customerId: string) {
       productId: true,
       quantity: true,
       vendorId: true,
-      vendor: { select: { id: true, shopName: true, minOrderValue: true, districtId: true, latitude: true, longitude: true } },
+      vendor: { select: { id: true, shopName: true, minOrderValue: true, districtId: true, latitude: true, longitude: true, isVerified: true, premiumExpiresAt: true } },
       product: {
         select: {
           id: true,
@@ -1058,13 +1070,24 @@ export async function getCart(customerId: string) {
   const tax = (taxable * taxPercent) / 100;
   const grandTotal = taxable + deliveryCharge + tax;
 
-  const byVendor: Record<string, typeof items> = {};
-  for (const item of items) {
+  const normalizedItems = items.map((item) => ({
+    ...item,
+    vendor: {
+      ...item.vendor,
+      isVerified: Boolean(
+        item.vendor?.isVerified &&
+          (!item.vendor.premiumExpiresAt || new Date(item.vendor.premiumExpiresAt) > new Date())
+      ),
+    },
+  }));
+
+  const byVendor: Record<string, typeof normalizedItems> = {};
+  for (const item of normalizedItems) {
     if (!byVendor[item.vendorId]) byVendor[item.vendorId] = [];
     byVendor[item.vendorId].push(item);
   }
   return {
-    items,
+    items: normalizedItems,
     byVendor: Object.entries(byVendor).map(([vendorId, vendorItems]) => ({ vendorId, vendor: vendorItems[0].vendor, items: vendorItems })),
     summary: { subtotal, discount, deliveryCharge, tax, taxPercent, grandTotal, couponCode: couponPreview?.code ?? null },
   };
@@ -1658,15 +1681,27 @@ export async function createBulkEnquiry(
 }
 
 export async function listCustomerEnquiries(customerId: string) {
-  return prisma.bulkEnquiry.findMany({
+  const list = await prisma.bulkEnquiry.findMany({
     where: { customerId },
     orderBy: { createdAt: 'desc' },
     take: 50,
     include: {
-      vendor: { select: { id: true, shopName: true, phone: true, isVerified: true } },
+      vendor: { select: { id: true, shopName: true, phone: true, isVerified: true, premiumExpiresAt: true } },
       product: { select: { id: true, name: true, unit: true, sellingPrice: true, images: { take: 1, select: { url: true } } } },
     },
   });
+  return list.map((enq) => ({
+    ...enq,
+    vendor: enq.vendor
+      ? {
+          ...enq.vendor,
+          isVerified: Boolean(
+            enq.vendor.isVerified &&
+              (!enq.vendor.premiumExpiresAt || new Date(enq.vendor.premiumExpiresAt) > new Date())
+          ),
+        }
+      : enq.vendor,
+  }));
 }
 
 // ─── Notifications ─────────────────────────────────────────────────────────────
