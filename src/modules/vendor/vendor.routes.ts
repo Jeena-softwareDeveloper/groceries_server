@@ -239,3 +239,18 @@ vendorRoutes.post('/premium/subscribe', async (req, res, next) => {
     sendSuccess(res, await submitVerificationPayment(req.user!.sub, req.body), 201);
   } catch (e) { next(e); }
 });
+
+// ─── Customer Invite & Welcome Offer ──────────────────────────────────────────
+vendorRoutes.get('/invite', async (req, res, next) => {
+  try {
+    const { getVendorInviteDashboard } = await import('../referral/referral.service.js');
+    sendSuccess(res, await getVendorInviteDashboard(req.user!.sub));
+  } catch (e) { next(e); }
+});
+
+vendorRoutes.put('/invite', async (req, res, next) => {
+  try {
+    const { updateVendorInviteOffer } = await import('../referral/referral.service.js');
+    sendSuccess(res, await updateVendorInviteOffer(req.user!.sub, req.body));
+  } catch (e) { next(e); }
+});

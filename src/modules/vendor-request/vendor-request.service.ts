@@ -70,12 +70,40 @@ export async function upsertDraft(customerId: string, data: Record<string, unkno
   const restrictedFields = [
     'id', 'customerId', 'status', 'createdAt', 'updatedAt',
     'district', 'area', 'customer', 'adminRemarks', 'rejectionReason',
-    'reviewedBy', 'reviewedAt', 'submittedAt'
+    'reviewedBy', 'reviewedAt', 'submittedAt',
+    'referredByCustomerId', 'referredByCustomer', 'staffId', 'staff'
   ];
   restrictedFields.forEach(f => delete cleanData[f]);
 
-  // If cleanData doesn't have staffReferralCode, inherit from customer's staff relation
-  if (!cleanData.staffReferralCode) {
+  const rawCode = String(
+    cleanData.customerReferralCode ?? cleanData.staffReferralCode ?? cleanData.referralCode ?? '',
+  ).trim().toUpperCase();
+  delete cleanData.referralCode;
+
+  if (rawCode) {
+    const { resolveAnyReferralCode } = await import('../referral/referral.service.js');
+    const resolved = await resolveAnyReferralCode(rawCode);
+    if (resolved?.kind === 'CUSTOMER') {
+      if (resolved.customer.id === customerId) {
+        throw new AppError('VALIDATION_ERROR', 'You cannot use your own referral code.', 422);
+      }
+      cleanData.referredByCustomerId = resolved.customer.id;
+      cleanData.customerReferralCode = resolved.customer.referralCode;
+      cleanData.staffReferralCode = null;
+      cleanData.staffId = null;
+    } else if (resolved?.kind === 'STAFF') {
+      cleanData.staffId = resolved.staff.id;
+      cleanData.staffReferralCode = resolved.staff.code;
+      cleanData.customerReferralCode = null;
+      cleanData.referredByCustomerId = null;
+    } else {
+      cleanData.staffReferralCode = rawCode;
+      cleanData.customerReferralCode = rawCode;
+    }
+  }
+
+  // If no explicit referral code was entered, inherit from customer's staff relation
+  if (!cleanData.staffReferralCode && !cleanData.customerReferralCode) {
     const customer = await prisma.customer.findUnique({
       where: { id: customerId },
       include: { referredByStaff: { select: { code: true } } }
@@ -151,6 +179,9 @@ export async function submitApplication(customerId: string) {
       accountNumber,
     },
   });
+
+  const { onVendorRequestSubmitted } = await import('../referral/referral.service.js');
+  onVendorRequestSubmitted(updatedReq.id).catch((e) => console.error('Referral notify failed:', e));
 
   // Auto-approve if the feature flag requires NO manual approval
   const { getSettings } = await import('../admin/settings/settings.service.js');
@@ -255,10 +286,25 @@ export async function approveRequest(id: string, adminId: string) {
 
   const vendorCode = `VND-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
 
-  // Resolve staffReferralCode → staffId FK (check request first, then fallback to customer record)
+  // Resolve staffReferralCode / customerReferralCode
   let staffCode = req.staffReferralCode || null;
   let resolvedStaffId: string | null = null;
-  if (staffCode) {
+  let customerRefCode = req.customerReferralCode || null;
+  let resolvedReferredByCustomerId: string | null = req.referredByCustomerId || null;
+
+  const lookupCode = customerRefCode || staffCode;
+  if (!resolvedReferredByCustomerId && lookupCode) {
+    const { resolveAnyReferralCode } = await import('../referral/referral.service.js');
+    const resolved = await resolveAnyReferralCode(lookupCode);
+    if (resolved?.kind === 'CUSTOMER' && resolved.customer.id !== req.customerId) {
+      resolvedReferredByCustomerId = resolved.customer.id;
+      customerRefCode = resolved.customer.referralCode;
+      staffCode = null;
+    } else if (resolved?.kind === 'STAFF') {
+      resolvedStaffId = resolved.staff.id;
+      staffCode = resolved.staff.code;
+    }
+  } else if (staffCode && !resolvedStaffId) {
     const foundStaff = await prisma.staff.findFirst({
       where: {
         OR: [
@@ -271,7 +317,7 @@ export async function approveRequest(id: string, adminId: string) {
   }
 
   // Fallback to customer's linked staff if request had no referral code
-  if (!resolvedStaffId) {
+  if (!resolvedStaffId && !resolvedReferredByCustomerId) {
     const customer = await prisma.customer.findUnique({
       where: { id: req.customerId },
       include: { referredByStaff: { select: { id: true, code: true } } }
@@ -316,6 +362,8 @@ export async function approveRequest(id: string, adminId: string) {
         approvedBy: adminId,
         staffReferralCode: staffCode || null,
         staffId: resolvedStaffId,
+        customerReferralCode: customerRefCode || null,
+        referredByCustomerId: resolvedReferredByCustomerId,
       },
     });
 
@@ -327,11 +375,19 @@ export async function approveRequest(id: string, adminId: string) {
         reviewedAt: new Date(),
         staffId: resolvedStaffId, // store resolved FK
         staffReferralCode: staffCode || null,
+        customerReferralCode: customerRefCode || null,
+        referredByCustomerId: resolvedReferredByCustomerId,
       },
     });
 
     return { vendor: createdVendor };
   });
+
+  // Notify referring customer that shop is now approved
+  if (resolvedReferredByCustomerId) {
+    const { onVendorRequestApproved } = await import('../referral/referral.service.js');
+    onVendorRequestApproved(vendor.id).catch(() => {});
+  }
 
   // Log audit event for the referring staff
   if (resolvedStaffId) {

@@ -36,6 +36,18 @@ const DEFAULT_SETTINGS: Record<string, unknown> = {
       { id: '1_YEAR', name: '1 Year', price: 3999, originalPrice: 9999, durationDays: 365, popular: false },
     ],
   },
+  referralProgram: {
+    enabled: true,
+    payoutMode: 'MONTHLY_SALARY',
+    salaryDayOfMonth: 1,
+    firstRechargePct: 15,
+    renewalPct: 10,
+    recurringMaxMonths: 0,
+    vendorBonusDays: 7,
+    vendorCustomerRewardType: 'BONUS_DAYS',
+    vendorCustomerRewardValue: 2,
+    minWithdrawalAmount: 500,
+  },
 };
 
 export async function getSettings() {

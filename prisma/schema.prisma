@@ -101,6 +101,16 @@ model Vendor {
   staffReferralCode String?
   staffId           String?
   referredByStaff   Staff?        @relation("StaffReferredVendors", fields: [staffId], references: [id], onDelete: SetNull)
+  customerReferralCode String?
+  referredByCustomerId String?
+  referredByCustomer   Customer?  @relation("CustomerReferredVendors", fields: [referredByCustomerId], references: [id], onDelete: SetNull)
+  referralBonusGranted Boolean    @default(false)
+  inviteOfferEnabled   Boolean    @default(false)
+  inviteOfferTitle     String?
+  inviteOfferDiscountType String? // FLAT | PERCENT
+  inviteOfferDiscountVal  Decimal?
+  inviteOfferMinOrder     Decimal?
+  inviteCouponId       String?
   pushToken         String?
   fcmToken          String?
   isVerified        Boolean      @default(false)
@@ -126,11 +136,14 @@ model Vendor {
   walletTransactions VendorWalletTransaction[]
   verificationRequests VendorVerificationRequest[]
   enquiries            BulkEnquiry[]
+  invitedCustomers     Customer[]                @relation("VendorInvitedCustomers")
+  referralCommissions  ReferralCommission[]
 
   @@index([areaId])
   @@index([districtId])
   @@index([status])
   @@index([districtId, status, isOpen])
+  @@index([referredByCustomerId])
 }
 
 model VendorStaff {
@@ -342,10 +355,20 @@ model Customer {
   deviceLocations DeviceLocation[]
   enquiries       BulkEnquiry[]
 
+  referralCode           String?         @unique
+  referredByVendorId     String?
+  referredByVendor       Vendor?         @relation("VendorInvitedCustomers", fields: [referredByVendorId], references: [id], onDelete: SetNull)
+  vendorInviteRewarded   Boolean         @default(false)
+  referredVendors        Vendor[]        @relation("CustomerReferredVendors")
+  referredVendorRequests VendorRequest[] @relation("CustomerReferredVendorRequests")
+  referralCommissions    ReferralCommission[]
+  walletWithdrawals      WalletWithdrawalRequest[]
+
   staffId         String?
   referredByStaff Staff?           @relation("StaffReferredCustomers", fields: [staffId], references: [id])
 
   @@index([staffId])
+  @@index([referredByVendorId])
 }
 
 model DeviceLocation {
@@ -789,20 +812,24 @@ model VendorRequest {
   reviewedBy        String?  // SuperAdmin ID who reviewed
   reviewedAt        DateTime?
   submittedAt       DateTime?
-  staffReferralCode String?  // raw code string (kept for legacy display)
-  staffId           String?  // FK to Staff — set when referral code is resolved
+  staffReferralCode    String?  // raw code string (kept for legacy display)
+  staffId              String?  // FK to Staff — set when referral code is resolved
+  customerReferralCode String?
+  referredByCustomerId String?
 
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
-  customer   Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  district   District? @relation(fields: [districtId], references: [id])
-  area       Area?     @relation(fields: [areaId], references: [id])
-  staff      Staff?    @relation(fields: [staffId], references: [id], onDelete: SetNull)
+  customer           Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  district           District? @relation(fields: [districtId], references: [id])
+  area               Area?     @relation(fields: [areaId], references: [id])
+  staff              Staff?    @relation(fields: [staffId], references: [id], onDelete: SetNull)
+  referredByCustomer Customer? @relation("CustomerReferredVendorRequests", fields: [referredByCustomerId], references: [id], onDelete: SetNull)
 
   @@index([customerId])
   @@index([status])
   @@index([staffId])
+  @@index([referredByCustomerId])
 }
 
 model OtpSession {
@@ -963,6 +990,57 @@ model BulkEnquiry {
 
   @@index([vendorId, status])
   @@index([customerId])
+  @@index([createdAt])
+}
+
+// ─── Referral Commission (Monthly Salary Ledger) & Withdrawals ──────────────
+
+model ReferralCommission {
+  id                    String    @id @default(cuid())
+  customerId            String
+  vendorId              String
+  verificationRequestId String
+  planName              String
+  planAmount            Decimal
+  commissionPct         Decimal
+  commissionAmount      Decimal
+  installmentNo         Int       @default(1)
+  totalInstallments     Int       @default(1)
+  isFirstRecharge       Boolean   @default(false)
+  dueMonth              String    // e.g. "2026-12"
+  status                String    @default("SCHEDULED") // SCHEDULED | CREDITED | CANCELLED
+  creditedAt            DateTime?
+  walletTransactionId   String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  vendor   Vendor   @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, status])
+  @@index([vendorId])
+  @@index([dueMonth, status])
+  @@index([verificationRequestId])
+}
+
+model WalletWithdrawalRequest {
+  id             String    @id @default(cuid())
+  customerId     String
+  amount         Decimal
+  upiId          String
+  accountHolder  String?
+  status         String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  adminRemarks   String?
+  transactionRef String?
+  reviewedBy     String?
+  reviewedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId])
+  @@index([status])
   @@index([createdAt])
 }
 

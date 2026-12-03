@@ -147,32 +147,19 @@ export async function verifyCustomerOtp(phone: string, otp: string, deviceName?:
   if (!customer) {
     isNewUser = true;
 
-    // Resolve staff referral code to a staffId if provided
-    let staffId: string | undefined;
-    if (staffReferralCode && staffReferralCode.trim()) {
-      const cleanCode = staffReferralCode.trim().toUpperCase();
-      const staff = await prisma.staff.findUnique({ where: { code: cleanCode } });
-      if (staff) staffId = staff.id;
-    }
+    const { ensureCustomerReferralCode, applyReferralForCustomer } = await import('../referral/referral.service.js');
 
     customer = await prisma.customer.create({
       data: {
         phone: normalized,
         wallet: { create: {} },
-        ...(staffId ? { staffId } : {}),
       },
     });
 
-    // Log a CUSTOMER_ONBOARDED audit event for the referring staff
-    if (staffId) {
-      await prisma.staffAuditLog.create({
-        data: {
-          staffId,
-          action: 'CUSTOMER_ONBOARDED',
-          platform: 'App',
-          metadata: JSON.stringify({ customerId: customer.id, phone: customer.phone }),
-        }
-      }).catch(() => {}); // non-critical
+    await ensureCustomerReferralCode(customer.id).catch(() => {});
+
+    if (staffReferralCode && staffReferralCode.trim()) {
+      await applyReferralForCustomer(customer.id, staffReferralCode.trim()).catch(() => {});
     }
 
     sendNotification({
@@ -181,22 +168,13 @@ export async function verifyCustomerOtp(phone: string, otp: string, deviceName?:
       title: '👋 Welcome to All Time Market!',
       body: 'Find fresh groceries and daily essentials from your favorite local shops with quick delivery!',
     }).catch(() => {});
-  } else if (!customer.staffId && staffReferralCode && staffReferralCode.trim()) {
-    const cleanCode = staffReferralCode.trim().toUpperCase();
-    const staff = await prisma.staff.findUnique({ where: { code: cleanCode } });
-    if (staff) {
-      customer = await prisma.customer.update({
-        where: { id: customer.id },
-        data: { staffId: staff.id },
-      });
-      await prisma.staffAuditLog.create({
-        data: {
-          staffId: staff.id,
-          action: 'CUSTOMER_ONBOARDED',
-          platform: 'App',
-          metadata: JSON.stringify({ customerId: customer.id, phone: customer.phone }),
-        }
-      }).catch(() => {});
+  } else if (staffReferralCode && staffReferralCode.trim()) {
+    const { ensureCustomerReferralCode, applyReferralForCustomer } = await import('../referral/referral.service.js');
+    if (!customer.referralCode) {
+      await ensureCustomerReferralCode(customer.id).catch(() => {});
+    }
+    if (!customer.staffId && !customer.referredByVendorId) {
+      await applyReferralForCustomer(customer.id, staffReferralCode.trim()).catch(() => {});
     }
   }
 

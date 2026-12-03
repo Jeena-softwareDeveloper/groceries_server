@@ -25,6 +25,9 @@ async function bootstrap() {
   app.listen(Number(env.PORT), '0.0.0.0', () => {
     logger.info(`DistrictMart API → http://localhost:${env.PORT}`);
     logger.info(`Swagger docs → http://localhost:${env.PORT}/api/docs`);
+    import('./modules/referral/referral.service.js')
+      .then(({ startMonthlySalaryScheduler }) => startMonthlySalaryScheduler())
+      .catch((err) => logger.error({ err }, 'Failed to start monthly salary scheduler'));
   });
 
 

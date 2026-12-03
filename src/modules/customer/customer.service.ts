@@ -1147,7 +1147,9 @@ export async function applyCartCoupon(customerId: string, code: string) {
   const cartItems = await prisma.cartItem.findMany({ where: { customerId }, include: { product: true } });
   if (cartItems.length === 0) throw new ValidationError('Cart is empty');
   const subtotal = cartItems.reduce((s, i) => s + Number(i.product.sellingPrice) * i.quantity, 0);
-  const { coupon, discount } = await validateCoupon(code, customerId, subtotal);
+  const vendorIds = Array.from(new Set(cartItems.map((i) => i.vendorId)));
+  const categoryIds = Array.from(new Set(cartItems.map((i) => i.product.categoryId)));
+  const { coupon, discount } = await validateCoupon(code, customerId, subtotal, vendorIds, categoryIds);
   await setCartCouponCode(customerId, coupon.code);
   return { code: coupon.code, discount, message: `Coupon applied — you save ₹${discount.toFixed(0)}` };
 }
@@ -1215,7 +1217,9 @@ export async function checkout(customerId: string, addressId: string, paymentMet
   let totalDiscount = 0;
   let couponRecord: { id: string; code: string } | null = null;
   if (appliedCode) {
-    const validated = await validateCoupon(appliedCode, customerId, cartSubtotal);
+    const vendorIds = Array.from(byVendor.keys());
+    const categoryIds = Array.from(new Set(cartItems.map((i) => i.product.categoryId)));
+    const validated = await validateCoupon(appliedCode, customerId, cartSubtotal, vendorIds, categoryIds);
     totalDiscount = validated.discount;
     couponRecord = { id: validated.coupon.id, code: validated.coupon.code };
   }
@@ -1730,19 +1734,35 @@ export async function getCustomerCoupons(customerId: string) {
 }
 // ─── Wallet ────────────────────────────────────────────────────────────────────
 export async function getWallet(customerId: string) {
-  const wallet = await prisma.wallet.findUnique({ 
-    where: { customerId }, 
-    select: {
-      id: true,
-      balance: true,
-      transactions: { 
-        orderBy: { createdAt: 'desc' }, 
-        take: 20,
-        select: { id: true, type: true, amount: true, reference: true, description: true, createdAt: true }
-      }
-    } 
-  });
-  return wallet ?? { balance: 0, transactions: [] };
+  const { ensureCustomerReferralCode, getReferralSettings } = await import('../referral/referral.service.js');
+  const [referralCode, settings, wallet, withdrawals] = await Promise.all([
+    ensureCustomerReferralCode(customerId),
+    getReferralSettings(),
+    prisma.wallet.findUnique({
+      where: { customerId },
+      select: {
+        id: true,
+        balance: true,
+        transactions: {
+          orderBy: { createdAt: 'desc' },
+          take: 30,
+          select: { id: true, type: true, amount: true, reference: true, description: true, createdAt: true },
+        },
+      },
+    }),
+    prisma.walletWithdrawalRequest.findMany({
+      where: { customerId },
+      orderBy: { createdAt: 'desc' },
+      take: 15,
+    }),
+  ]);
+  return {
+    balance: Number(wallet?.balance ?? 0),
+    transactions: (wallet?.transactions ?? []).map((t) => ({ ...t, amount: Number(t.amount) })),
+    referralCode,
+    minWithdrawalAmount: settings.minWithdrawalAmount,
+    withdrawals: withdrawals.map((w) => ({ ...w, amount: Number(w.amount) })),
+  };
 }
 
 // ─── Static pages ──────────────────────────────────────────────────────────────

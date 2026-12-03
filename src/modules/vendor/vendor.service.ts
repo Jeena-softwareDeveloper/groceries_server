@@ -548,6 +548,12 @@ export async function updateOrderStatus(vendorId: string, orderId: string, statu
   });
 
   notifyOrderStatusChanged(updatedOrder, status).catch((e) => console.error('[Notification Error]:', e));
+  if (status === 'DELIVERED') {
+    const { onCustomerOrderDeliveredForVendorInvite } = await import('../referral/referral.service.js');
+    onCustomerOrderDeliveredForVendorInvite(updatedOrder.id).catch((e) =>
+      console.error('[VendorInviteRewardError]:', e),
+    );
+  }
   return updatedOrder;
 }
 

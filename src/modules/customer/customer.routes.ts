@@ -356,6 +356,55 @@ customerRoutes.post('/notifications/test', ...auth, async (req, res, next) => {
 customerRoutes.get('/wallet', ...auth, async (req, res, next) => {
   try { sendSuccess(res, await svc.getWallet(req.user!.sub)); } catch (e) { next(e); }
 });
+customerRoutes.post('/wallet/withdraw', ...auth, async (req, res, next) => {
+  try {
+    const { requestWalletWithdrawal } = await import('../referral/referral.service.js');
+    sendSuccess(res, await requestWalletWithdrawal(req.user!.sub, req.body), 201);
+  } catch (e) { next(e); }
+});
+customerRoutes.get('/referrals/dashboard', ...auth, async (req, res, next) => {
+  try {
+    const { getCustomerReferralDashboard } = await import('../referral/referral.service.js');
+    sendSuccess(res, await getCustomerReferralDashboard(req.user!.sub));
+  } catch (e) { next(e); }
+});
+customerRoutes.post('/referrals/apply', ...auth, async (req, res, next) => {
+  try {
+    const { applyReferralForCustomer } = await import('../referral/referral.service.js');
+    sendSuccess(res, await applyReferralForCustomer(req.user!.sub, String(req.body?.code ?? '')));
+  } catch (e) { next(e); }
+});
+customerRoutes.get('/referrals/lookup', async (req, res, next) => {
+  try {
+    const { resolveAnyReferralCode } = await import('../referral/referral.service.js');
+    const code = String(req.query.code ?? '');
+    const resolved = await resolveAnyReferralCode(code);
+    if (!resolved) {
+      sendSuccess(res, { valid: false });
+      return;
+    }
+    if (resolved.kind === 'CUSTOMER') {
+      sendSuccess(res, {
+        valid: true,
+        kind: 'CUSTOMER',
+        code: resolved.customer.referralCode,
+        label: resolved.customer.name || `Partner (${resolved.customer.referralCode})`,
+      });
+      return;
+    }
+    if (resolved.kind === 'STAFF') {
+      sendSuccess(res, { valid: true, kind: 'STAFF', code: resolved.staff.code, label: resolved.staff.name });
+      return;
+    }
+    sendSuccess(res, {
+      valid: true,
+      kind: 'VENDOR',
+      code: resolved.vendor.code ?? resolved.vendor.slug,
+      label: resolved.vendor.shopName,
+      offerTitle: resolved.vendor.inviteOfferEnabled ? resolved.vendor.inviteOfferTitle : null,
+    });
+  } catch (e) { next(e); }
+});
 customerRoutes.post('/support/tickets', ...auth, async (req, res, next) => {
   try {
     const body = supportTicketSchema.parse(req.body);

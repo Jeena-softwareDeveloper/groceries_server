@@ -282,6 +282,13 @@ export async function approveVerificationRequest(requestId: string, adminId: str
       body: `Congratulations! Your payment for ${res.planName} (₹${res.amount}) has been verified. Your Blue Tick badge is now active until ${expDateStr}.`,
       data: { requestId: res.id, expiresAt: res.expiresAt?.toISOString() },
     }).catch(() => {});
+
+    // Trigger referral bonus days (Vendor) & recurring salary commission (Referring Customer)
+    const { handleVendorVerificationReferral } = await import('../referral/referral.service.js');
+    await handleVendorVerificationReferral(res.id).catch((err) =>
+      console.error('[VerificationReferralError]', err),
+    );
+
     return res;
   });
 }
