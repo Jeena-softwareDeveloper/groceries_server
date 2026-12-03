@@ -1,8 +1,16 @@
 import { prisma } from '../../lib/prisma.js';
-import { NotFoundError, ValidationError } from '../../utils/errors.js';
+import { ForbiddenError, NotFoundError, ValidationError } from '../../utils/errors.js';
 import { getSettings } from '../admin/settings/settings.service.js';
 import { cacheDelPattern } from '../../lib/redis.js';
 import { sendNotification } from '../notification/notification.service.js';
+import { env } from '../../config/env.js';
+import {
+  createCashfreePaymentLink,
+  getCashfreePaymentLink,
+  isCashfreeConfigured,
+} from '../../lib/cashfree.js';
+
+const inFlightCashfreeVerifications = new Map<string, Promise<any>>();
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -12,13 +20,70 @@ export function isVendorPremiumActive(vendor: { isVerified?: boolean | null; pre
   return new Date(vendor.premiumExpiresAt) > new Date();
 }
 
+function calculateSubscriptionExpiresAt(
+  vendor: { isVerified?: boolean | null; premiumExpiresAt?: Date | null },
+  durationDays: number,
+  now = new Date(),
+): Date {
+  // If vendor already has an active subscription, extend from existing expiry
+  let anchorStart = now;
+  if (vendor.isVerified && vendor.premiumExpiresAt && new Date(vendor.premiumExpiresAt) > now) {
+    anchorStart = new Date(vendor.premiumExpiresAt);
+  }
+  return new Date(anchorStart.getTime() + durationDays * 24 * 60 * 60 * 1000);
+}
+
+async function runPostActivationEffects(res: {
+  id: string;
+  vendorId: string;
+  planName: string;
+  amount: unknown;
+  expiresAt: Date | null;
+}) {
+  await cacheDelPattern('home:feed:*');
+  const expDateStr = res.expiresAt
+    ? res.expiresAt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+    : '';
+  sendNotification({
+    vendorId: res.vendorId,
+    type: 'PREMIUM_APPROVED',
+    title: '🌟 Premium Blue Tick Activated!',
+    body: `Congratulations! Your payment for ${res.planName} (₹${res.amount}) has been verified. Your Blue Tick badge is now active until ${expDateStr}.`,
+    data: { requestId: res.id, expiresAt: res.expiresAt?.toISOString() },
+  }).catch(() => {});
+
+  // Trigger referral bonus days (Vendor) & recurring salary commission (Referring Customer)
+  const { handleVendorVerificationReferral } = await import('../referral/referral.service.js');
+  await handleVendorVerificationReferral(res.id).catch((err) =>
+    console.error('[VerificationReferralError]', err),
+  );
+}
+
+function normalizeCustomerPhone(rawPhone?: string | null): string {
+  const digits = (rawPhone || '').replace(/\D/g, '');
+  if (digits.length >= 10) return digits.slice(-10);
+  return '9999999999';
+}
+
+function getCashfreeWebhookUrl(): string | undefined {
+  try {
+    const parsed = new URL(env.IMAGE_BASE_URL);
+    if (parsed.protocol === 'https:') {
+      return `${parsed.origin}/api/v1/webhooks/cashfree`;
+    }
+  } catch {
+    // Ignore malformed IMAGE_BASE_URL
+  }
+  return undefined;
+}
+
 // ─── Vendor: Premium & Verification ───────────────────────────────────────────
 
 export async function getPremiumConfig() {
   const settings = await getSettings();
   const config = (settings.premiumSeller as any) || {};
   return {
-    upiId: config.upiId || 'alltimemarket@upi',
+    upiId: config.upiId || '',
     merchantName: config.merchantName || 'All Time Market',
     qrCodeUrl: config.qrCodeUrl || '',
     price: Number(config.price) || 499,
@@ -40,6 +105,7 @@ export async function getPremiumConfig() {
       { id: '3_MONTHS', name: '3 Months', price: 1299, originalPrice: 2999, durationDays: 90, popular: true },
       { id: '1_YEAR', name: '1 Year', price: 3999, originalPrice: 9999, durationDays: 365, popular: false },
     ],
+    cashfreeEnabled: isCashfreeConfigured(),
   };
 }
 
@@ -172,6 +238,195 @@ export async function submitVerificationPayment(
   return request;
 }
 
+export async function createCashfreePremiumLink(vendorId: string, requestedPlanId?: string) {
+  const [vendor, config] = await Promise.all([
+    prisma.vendor.findUnique({
+      where: { id: vendorId },
+      select: { id: true, shopName: true, phone: true, email: true },
+    }),
+    getPremiumConfig(),
+  ]);
+  if (!vendor) throw new NotFoundError('Vendor not found');
+
+  const plan = (requestedPlanId
+    ? config.plans.find((p: any) => p.id === requestedPlanId)
+    : undefined) || config.plans[0];
+
+  if (!plan || Number(plan.price) <= 0) {
+    throw new ValidationError('Invalid premium subscription plan');
+  }
+
+  const amount = Number(plan.price);
+  const durationDays = Number(plan.durationDays) || 30;
+  const planId = String(plan.id || '1_MONTH');
+  const planName = String(plan.name || 'Premium Blue Tick');
+  const linkId = `atm_bt_${vendor.id.slice(-8)}_${Date.now().toString(36)}`;
+  const expiryIso = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+  const cfLink = await createCashfreePaymentLink({
+    linkId,
+    amount,
+    purpose: `Premium Blue Tick - ${planName} (${vendor.shopName})`.slice(0, 100),
+    customerPhone: normalizeCustomerPhone(vendor.phone),
+    customerEmail: vendor.email?.includes('@') ? vendor.email : 'vendor@alltimemarket.in',
+    customerName: (vendor.shopName || 'All Time Market Vendor').slice(0, 80),
+    expiryIso,
+    notifyUrl: getCashfreeWebhookUrl(),
+    notes: {
+      type: 'VENDOR_BLUE_TICK',
+      vendorId: vendor.id,
+      planId,
+      planName,
+      durationDays: String(durationDays),
+      amount: String(amount),
+    },
+  });
+
+  return {
+    linkId: cfLink.link_id,
+    cfLinkId: cfLink.cf_link_id,
+    linkUrl: cfLink.link_url,
+    status: cfLink.link_status,
+    amount,
+    planId,
+    planName,
+    durationDays,
+    expiresAt: cfLink.link_expiry_time || expiryIso,
+  };
+}
+
+export async function verifyCashfreePremiumLink(expectedVendorId: string | undefined, linkId: string) {
+  const cleanLinkId = (linkId || '').trim();
+  if (!cleanLinkId) {
+    throw new ValidationError('Payment link ID is required');
+  }
+
+  const existingPromise = inFlightCashfreeVerifications.get(cleanLinkId);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const task = (async () => {
+    const existingApproved = await prisma.vendorVerificationRequest.findFirst({
+      where: { utrNumber: cleanLinkId, status: 'APPROVED' },
+    });
+    if (existingApproved) {
+      if (expectedVendorId && existingApproved.vendorId !== expectedVendorId) {
+        throw new ForbiddenError('This payment does not belong to your vendor account');
+      }
+      return {
+        verified: true,
+        alreadyProcessed: true,
+        status: 'PAID',
+        linkId: cleanLinkId,
+        request: existingApproved,
+        expiresAt: existingApproved.expiresAt,
+      };
+    }
+
+    const cfLink = await getCashfreePaymentLink(cleanLinkId);
+    const notes = cfLink.link_notes || {};
+    const resolvedVendorId = notes.vendorId || expectedVendorId;
+
+    if (expectedVendorId && notes.vendorId && notes.vendorId !== expectedVendorId) {
+      throw new ForbiddenError('This payment link belongs to a different account');
+    }
+    if (!resolvedVendorId) {
+      throw new ValidationError('Vendor metadata missing on payment link');
+    }
+
+    const amountPaid = Number(cfLink.link_amount_paid || 0);
+    const expectedAmount = Number(cfLink.link_amount || 0);
+
+    if (cfLink.link_status !== 'PAID' || amountPaid < expectedAmount) {
+      return {
+        verified: false,
+        alreadyProcessed: false,
+        status: cfLink.link_status,
+        linkId: cfLink.link_id,
+        linkUrl: cfLink.link_url,
+        amountPaid,
+      };
+    }
+
+    const [vendor, config] = await Promise.all([
+      prisma.vendor.findUnique({ where: { id: resolvedVendorId } }),
+      getPremiumConfig(),
+    ]);
+    if (!vendor) throw new NotFoundError('Vendor not found');
+
+    const matchedPlan = notes.planId
+      ? config.plans.find((p: any) => p.id === notes.planId)
+      : undefined;
+    const planId = notes.planId || matchedPlan?.id || '1_MONTH';
+    const planName = notes.planName || matchedPlan?.name || 'Premium Blue Tick';
+    const durationDays = Number(notes.durationDays) || Number(matchedPlan?.durationDays) || 30;
+    const paidAmount = amountPaid || Number(matchedPlan?.price) || expectedAmount;
+
+    const now = new Date();
+    const txResult = await prisma.$transaction(async (tx) => {
+      const raceExisting = await tx.vendorVerificationRequest.findFirst({
+        where: { utrNumber: cleanLinkId, status: 'APPROVED' },
+      });
+      if (raceExisting) {
+        return { request: raceExisting, newlyActivated: false };
+      }
+
+      const expiresAt = calculateSubscriptionExpiresAt(vendor, durationDays, now);
+
+      const created = await tx.vendorVerificationRequest.create({
+        data: {
+          vendorId: vendor.id,
+          planId,
+          planName,
+          amount: paidAmount,
+          durationDays,
+          upiId: 'CASHFREE',
+          utrNumber: cleanLinkId,
+          screenshotUrl: `cashfree://link/${cfLink.cf_link_id}`,
+          status: 'APPROVED',
+          adminNotes: `Auto-verified via Cashfree (cf_link_id: ${cfLink.cf_link_id})`,
+          reviewedBy: 'CASHFREE_AUTO',
+          reviewedAt: now,
+          startsAt: now,
+          expiresAt,
+        },
+      });
+
+      await tx.vendor.update({
+        where: { id: vendor.id },
+        data: {
+          isVerified: true,
+          premiumExpiresAt: expiresAt,
+          premiumPlanId: planId,
+        },
+      });
+
+      return { request: created, newlyActivated: true };
+    });
+
+    if (txResult.newlyActivated) {
+      await runPostActivationEffects(txResult.request);
+    }
+
+    return {
+      verified: true,
+      alreadyProcessed: !txResult.newlyActivated,
+      status: 'PAID',
+      linkId: cleanLinkId,
+      request: txResult.request,
+      expiresAt: txResult.request.expiresAt,
+    };
+  })();
+
+  inFlightCashfreeVerifications.set(cleanLinkId, task);
+  try {
+    return await task;
+  } finally {
+    inFlightCashfreeVerifications.delete(cleanLinkId);
+  }
+}
+
 // ─── Admin: Verification Management ──────────────────────────────────────────
 
 export async function listVerificationRequests(status?: string, page = 1, limit = 20, search?: string) {
@@ -240,13 +495,7 @@ export async function approveVerificationRequest(requestId: string, adminId: str
 
   const now = new Date();
   const duration = customDurationDays ?? request.durationDays ?? 30;
-
-  // If vendor already has an active subscription, extend from existing expiry
-  let startsAt = now;
-  if (request.vendor.isVerified && request.vendor.premiumExpiresAt && new Date(request.vendor.premiumExpiresAt) > now) {
-    startsAt = new Date(request.vendor.premiumExpiresAt);
-  }
-  const expiresAt = new Date(startsAt.getTime() + duration * 24 * 60 * 60 * 1000);
+  const expiresAt = calculateSubscriptionExpiresAt(request.vendor, duration, now);
 
   return prisma.$transaction(async (tx) => {
     // 1. Update verification request
@@ -274,24 +523,7 @@ export async function approveVerificationRequest(requestId: string, adminId: str
 
     return updatedRequest;
   }).then(async (res) => {
-    await cacheDelPattern('home:feed:*');
-    const expDateStr = res.expiresAt
-      ? res.expiresAt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
-      : '';
-    sendNotification({
-      vendorId: res.vendorId,
-      type: 'PREMIUM_APPROVED',
-      title: '🌟 Premium Blue Tick Activated!',
-      body: `Congratulations! Your payment for ${res.planName} (₹${res.amount}) has been verified. Your Blue Tick badge is now active until ${expDateStr}.`,
-      data: { requestId: res.id, expiresAt: res.expiresAt?.toISOString() },
-    }).catch(() => {});
-
-    // Trigger referral bonus days (Vendor) & recurring salary commission (Referring Customer)
-    const { handleVendorVerificationReferral } = await import('../referral/referral.service.js');
-    await handleVendorVerificationReferral(res.id).catch((err) =>
-      console.error('[VerificationReferralError]', err),
-    );
-
+    await runPostActivationEffects(res);
     return res;
   });
 }

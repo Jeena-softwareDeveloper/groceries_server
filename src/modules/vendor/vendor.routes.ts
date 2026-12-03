@@ -240,6 +240,20 @@ vendorRoutes.post('/premium/subscribe', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+vendorRoutes.post('/premium/cashfree-link', async (req, res, next) => {
+  try {
+    const { createCashfreePremiumLink } = await import('../verification/verification.service.js');
+    sendSuccess(res, await createCashfreePremiumLink(req.user!.sub, req.body?.planId), 201);
+  } catch (e) { next(e); }
+});
+
+vendorRoutes.post('/premium/cashfree-verify', async (req, res, next) => {
+  try {
+    const { verifyCashfreePremiumLink } = await import('../verification/verification.service.js');
+    sendSuccess(res, await verifyCashfreePremiumLink(req.user!.sub, req.body?.linkId));
+  } catch (e) { next(e); }
+});
+
 // ─── Customer Invite & Welcome Offer ──────────────────────────────────────────
 vendorRoutes.get('/invite', async (req, res, next) => {
   try {

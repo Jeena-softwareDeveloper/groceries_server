@@ -14,7 +14,8 @@ import { adminRoutes } from './modules/admin/admin.routes.js';
 import { vendorRoutes } from './modules/vendor/vendor.routes.js';
 import { customerRoutes } from './modules/customer/customer.routes.js';
 import { configRoutes } from './modules/config/config.routes.js';
-import { sendError } from './utils/response.js';
+import { sendError, sendSuccess } from './utils/response.js';
+import { verifyCashfreeWebhookSignature } from './lib/cashfree.js';
 import { swaggerSpec } from './docs/swagger.js';
 import path from 'path';
 import { getFileFromFTP } from './modules/upload/upload.controller.js';
@@ -49,7 +50,14 @@ export function createApp() {
     }),
   );
   app.use(cookieParser());
-  app.use(express.json({ limit: '10mb' }));
+  app.use(
+    express.json({
+      limit: '10mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    }),
+  );
   app.use(requestLogger);
   app.use(globalRateLimiter);
 
@@ -69,6 +77,33 @@ export function createApp() {
   app.use('/api/v1/vendor', vendorRoutes);
   app.use('/api/v1/customer', customerRoutes);
   app.use('/api/v1/config', configRoutes);
+
+  // Cashfree Payment Link Webhook (public, HMAC-verified)
+  app.post('/api/v1/webhooks/cashfree', async (req, res, next) => {
+    try {
+      const signature = req.headers['x-webhook-signature'] as string | undefined;
+      const timestamp = req.headers['x-webhook-timestamp'] as string | undefined;
+      const rawBody = (req as express.Request & { rawBody?: string }).rawBody;
+
+      if (!verifyCashfreeWebhookSignature(signature, timestamp, rawBody)) {
+        return sendError(res, 'INVALID_SIGNATURE', 'Invalid Cashfree webhook signature', 401);
+      }
+
+      const data = req.body?.data;
+      if (
+        data?.link_id &&
+        data?.link_status === 'PAID' &&
+        data?.link_notes?.type === 'VENDOR_BLUE_TICK'
+      ) {
+        const { verifyCashfreePremiumLink } = await import('./modules/verification/verification.service.js');
+        await verifyCashfreePremiumLink(undefined, String(data.link_id));
+      }
+
+      return sendSuccess(res, { received: true });
+    } catch (e) {
+      return next(e);
+    }
+  });
 
   app.use((_req, res) => {
     sendError(res, 'NOT_FOUND', 'Route not found', 404);

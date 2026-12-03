@@ -13,7 +13,7 @@ const DEFAULT_SETTINGS: Record<string, unknown> = {
   minAppVersion: '0.1.0',
   playStoreUrl: '',
   premiumSeller: {
-    upiId: 'alltimemarket@upi',
+    upiId: '',
     merchantName: 'All Time Market',
     qrCodeUrl: '',
     price: 499,
