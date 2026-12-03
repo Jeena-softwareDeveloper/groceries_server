@@ -78,16 +78,18 @@ export async function getVendorPremiumStatus(vendorId: string) {
     daysRemaining = Math.max(0, Math.ceil(diffTime / (1000 * 60 * 60 * 24)));
   }
 
-  const latestRequest = await prisma.vendorVerificationRequest.findFirst({
-    where: { vendorId },
-    orderBy: { createdAt: 'desc' },
-  });
-
-  const history = await prisma.vendorVerificationRequest.findMany({
-    where: { vendorId },
-    orderBy: { createdAt: 'desc' },
-    take: 10,
-  });
+  const [latestRequest, history, config] = await Promise.all([
+    prisma.vendorVerificationRequest.findFirst({
+      where: { vendorId },
+      orderBy: { createdAt: 'desc' },
+    }),
+    prisma.vendorVerificationRequest.findMany({
+      where: { vendorId },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+    }),
+    getPremiumConfig(),
+  ]);
 
   return {
     isVerified,
@@ -97,6 +99,7 @@ export async function getVendorPremiumStatus(vendorId: string) {
     premiumPlanId: vendor.premiumPlanId,
     latestRequest,
     history,
+    config,
   };
 }
 
