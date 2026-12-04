@@ -1,9 +1,11 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { cacheGet, cacheSet, cacheDel, cacheDelPattern } from '../../lib/redis.js';
 import { NotFoundError, ValidationError, ForbiddenError } from '../../utils/errors.js';
 import { env } from '../../config/env.js';
 import { randomBytes } from 'crypto';
 import { notifyNewOrderPlaced, sendNotification } from '../notification/notification.service.js';
+import { getPublicPaymentConfig } from '../admin/settings/settings.service.js';
 
 const memCartCoupons = new Map<string, string>();
 
@@ -1159,12 +1161,23 @@ export async function removeCartCoupon(customerId: string) {
   return { removed: true };
 }
 
-// ─── Checkout (split orders per vendor) ────────────────────────────────────────
-export async function checkout(customerId: string, addressId: string, paymentMethod: 'COD' | 'RAZORPAY' = 'COD', couponCode?: string) {
-  if (paymentMethod !== 'COD') {
-    throw new ValidationError('Only Cash on Delivery is available right now');
-  }
+export interface PreparedVendorGroup {
+  vendorId: string;
+  subtotal: number;
+  discount: number;
+  deliveryCharge: number;
+  tax: number;
+  grandTotal: number;
+  items: Array<{
+    productId: string;
+    name: string;
+    quantity: number;
+    unitPrice: number;
+    total: number;
+  }>;
+}
 
+export async function validateAndPrepareCartCheckout(customerId: string, addressId: string, couponCode?: string) {
   const address = await prisma.address.findFirst({ where: { id: addressId, customerId } });
   if (!address) throw new NotFoundError('Address not found');
 
@@ -1232,6 +1245,142 @@ export async function checkout(customerId: string, addressId: string, paymentMet
   const taxTotal = (taxable * taxPercent) / 100;
   const grandTotalAll = taxable + deliveryChargeTotal + taxTotal;
 
+  const vendorCount = byVendor.size;
+  const vendorGroups: PreparedVendorGroup[] = [];
+  for (const [vendorId, items] of byVendor) {
+    const subtotal = items.reduce((s, i) => s + Number(i.product.sellingPrice) * i.quantity, 0);
+    const share = cartSubtotal > 0 ? subtotal / cartSubtotal : 1 / vendorCount;
+    const discount = totalDiscount * share;
+    const deliveryCharge = deliveryChargeTotal * share;
+    const tax = taxTotal * share;
+    const grandTotal = subtotal - discount + deliveryCharge + tax;
+    vendorGroups.push({
+      vendorId,
+      subtotal,
+      discount,
+      deliveryCharge,
+      tax,
+      grandTotal,
+      items: items.map((i) => ({
+        productId: i.productId,
+        name: i.product.name,
+        quantity: i.quantity,
+        unitPrice: Number(i.product.sellingPrice),
+        total: Number(i.product.sellingPrice) * i.quantity,
+      })),
+    });
+  }
+
+  return {
+    address,
+    vendorGroups,
+    couponRecord,
+    summary: {
+      subtotal: cartSubtotal,
+      discount: totalDiscount,
+      deliveryCharge: deliveryChargeTotal,
+      tax: taxTotal,
+      grandTotal: grandTotalAll,
+    },
+  };
+}
+
+export async function fulfillOrdersInTransaction(
+  tx: Prisma.TransactionClient,
+  params: {
+    customerId: string;
+    addressId: string;
+    paymentId: string;
+    vendorGroups: PreparedVendorGroup[];
+    couponRecord: { id: string; code: string } | null;
+  },
+) {
+  const orders = [];
+  for (const group of params.vendorGroups) {
+    const orderNumber = `ORD-${Date.now()}-${randomBytes(3).toString('hex')}`;
+    const order = await tx.order.create({
+      data: {
+        orderNumber,
+        customerId: params.customerId,
+        vendorId: group.vendorId,
+        addressId: params.addressId,
+        paymentId: params.paymentId,
+        subtotal: group.subtotal,
+        discount: group.discount,
+        deliveryCharge: group.deliveryCharge,
+        tax: group.tax,
+        grandTotal: group.grandTotal,
+        couponCode: params.couponRecord?.code,
+        status: 'PLACED',
+        items: {
+          create: group.items.map((i) => ({
+            productId: i.productId,
+            name: i.name,
+            quantity: i.quantity,
+            unitPrice: i.unitPrice,
+            total: i.total,
+          })),
+        },
+      },
+      include: { items: true, vendor: { select: { shopName: true } } },
+    });
+
+    for (const item of group.items) {
+      const stockUpdate = await tx.inventory.updateMany({
+        where: { productId: item.productId, stock: { gte: item.quantity } },
+        data: { stock: { decrement: item.quantity } },
+      });
+      if (stockUpdate.count === 0) {
+        throw new ValidationError(`Insufficient stock for ${item.name}`);
+      }
+    }
+
+    await tx.notification.create({
+      data: {
+        vendorId: group.vendorId,
+        type: 'ORDER',
+        title: 'New order received',
+        body: `Order ${orderNumber} — ₹${Number(group.grandTotal).toFixed(0)}`,
+        data: { orderId: order.id },
+      },
+    });
+
+    orders.push(order);
+  }
+
+  if (params.couponRecord) {
+    const usedCount = await tx.customerCoupon.count({
+      where: { customerId: params.customerId, couponId: params.couponRecord.id },
+    });
+    if (usedCount === 0) {
+      await tx.coupon.update({ where: { id: params.couponRecord.id }, data: { usedCount: { increment: 1 } } });
+      await tx.customerCoupon.create({ data: { customerId: params.customerId, couponId: params.couponRecord.id } });
+    }
+  }
+
+  await tx.cartItem.deleteMany({ where: { customerId: params.customerId } });
+  await setCartCouponCode(params.customerId, null);
+  return orders;
+}
+
+export async function finalizeOrderPostCommit(orders: any[]) {
+  await cacheDelPattern('home:feed:*');
+  for (const order of orders) {
+    notifyNewOrderPlaced(order).catch((e) => console.error('[Notification Error]:', e));
+  }
+}
+
+// ─── Checkout (split orders per vendor) ────────────────────────────────────────
+export async function checkout(customerId: string, addressId: string, paymentMethod: 'COD' | 'RAZORPAY' = 'RAZORPAY', couponCode?: string) {
+  const paymentCfg = await getPublicPaymentConfig();
+  if (paymentMethod !== 'COD') {
+    throw new ValidationError('For online payment, please complete checkout via Razorpay.');
+  }
+  if (paymentCfg.onlineOnly || !paymentCfg.codEnabled) {
+    throw new ValidationError('Cash on Delivery is disabled. Customers must complete payment online via Razorpay.');
+  }
+
+  const prepared = await validateAndPrepareCartCheckout(customerId, addressId, couponCode);
   const paymentRef = `pay_${randomBytes(8).toString('hex')}`;
 
   const result = await prisma.$transaction(async (tx) => {
@@ -1239,93 +1388,24 @@ export async function checkout(customerId: string, addressId: string, paymentMet
       data: {
         reference: paymentRef,
         customerId,
-        amount: grandTotalAll,
-        method: paymentMethod,
-        status: paymentMethod === 'COD' ? 'PENDING' : 'PENDING',
+        amount: prepared.summary.grandTotal,
+        method: 'COD',
+        status: 'PENDING',
       },
     });
 
-    const orders = [];
-    let vendorIndex = 0;
-    const vendorCount = byVendor.size;
+    const orders = await fulfillOrdersInTransaction(tx, {
+      customerId,
+      addressId,
+      paymentId: payment.id,
+      vendorGroups: prepared.vendorGroups,
+      couponRecord: prepared.couponRecord,
+    });
 
-    for (const [vendorId, items] of byVendor) {
-      const subtotal = items.reduce((s, i) => s + Number(i.product.sellingPrice) * i.quantity, 0);
-      const share = cartSubtotal > 0 ? subtotal / cartSubtotal : 1 / vendorCount;
-      const discount = totalDiscount * share;
-      const deliveryCharge = deliveryChargeTotal * share;
-      const tax = taxTotal * share;
-      const grandTotal = subtotal - discount + deliveryCharge + tax;
-      const orderNumber = `ORD-${Date.now()}-${randomBytes(3).toString('hex')}`;
-      vendorIndex++;
-
-      const order = await tx.order.create({
-        data: {
-          orderNumber,
-          customerId,
-          vendorId,
-          addressId,
-          paymentId: payment.id,
-          subtotal,
-          discount,
-          deliveryCharge,
-          tax,
-          grandTotal,
-          couponCode: couponRecord?.code,
-          status: 'PLACED',
-          items: {
-            create: items.map((i) => ({
-              productId: i.productId,
-              name: i.product.name,
-              quantity: i.quantity,
-              unitPrice: i.product.sellingPrice,
-              total: Number(i.product.sellingPrice) * i.quantity,
-            })),
-          },
-        },
-        include: { items: true, vendor: { select: { shopName: true } } },
-      });
-
-      for (const item of items) {
-        const stockUpdate = await tx.inventory.updateMany({
-          where: { productId: item.productId, stock: { gte: item.quantity } },
-          data: { stock: { decrement: item.quantity } },
-        });
-        if (stockUpdate.count === 0) {
-          throw new ValidationError(`Insufficient stock for ${item.product.name}`);
-        }
-      }
-
-      await tx.notification.create({
-        data: {
-          vendorId,
-          type: 'ORDER',
-          title: 'New order received',
-          body: `Order ${orderNumber} — ₹${Number(grandTotal).toFixed(0)}`,
-          data: { orderId: order.id },
-        },
-      });
-
-      orders.push(order);
-    }
-
-    if (couponRecord) {
-      await tx.coupon.update({ where: { id: couponRecord.id }, data: { usedCount: { increment: 1 } } });
-      await tx.customerCoupon.create({ data: { customerId, couponId: couponRecord.id } });
-    }
-
-    await tx.cartItem.deleteMany({ where: { customerId } });
-    await setCartCouponCode(customerId, null);
-    return { payment, orders, summary: { subtotal: cartSubtotal, discount: totalDiscount, deliveryCharge: deliveryChargeTotal, tax: taxTotal, grandTotal: grandTotalAll } };
+    return { payment, orders, summary: prepared.summary };
   });
 
-  await cacheDelPattern('home:feed:*');
-
-  // Trigger push & in-app notifications for customer and vendor
-  for (const order of result.orders) {
-    notifyNewOrderPlaced(order).catch((e) => console.error('[Notification Error]:', e));
-  }
-
+  await finalizeOrderPostCommit(result.orders);
   return result;
 }
 // ─── Orders ────────────────────────────────────────────────────────────────────

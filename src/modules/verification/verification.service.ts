@@ -9,8 +9,14 @@ import {
   getCashfreePaymentLink,
   isCashfreeConfigured,
 } from '../../lib/cashfree.js';
+import {
+  createRazorpayPaymentLink,
+  getRazorpayPaymentLink,
+  isRazorpayConfigured,
+} from '../../lib/razorpay.js';
 
 const inFlightCashfreeVerifications = new Map<string, Promise<any>>();
+const inFlightRazorpayVerifications = new Map<string, Promise<any>>();
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -106,6 +112,7 @@ export async function getPremiumConfig() {
       { id: '1_YEAR', name: '1 Year', price: 3999, originalPrice: 9999, durationDays: 365, popular: false },
     ],
     cashfreeEnabled: isCashfreeConfigured(),
+    razorpayEnabled: isRazorpayConfigured(),
   };
 }
 
@@ -424,6 +431,197 @@ export async function verifyCashfreePremiumLink(expectedVendorId: string | undef
     return await task;
   } finally {
     inFlightCashfreeVerifications.delete(cleanLinkId);
+  }
+}
+
+export async function createRazorpayPremiumLink(vendorId: string, requestedPlanId?: string) {
+  const [vendor, config] = await Promise.all([
+    prisma.vendor.findUnique({
+      where: { id: vendorId },
+      select: { id: true, shopName: true, phone: true, email: true },
+    }),
+    getPremiumConfig(),
+  ]);
+  if (!vendor) throw new NotFoundError('Vendor not found');
+
+  const plan =
+    (requestedPlanId ? config.plans.find((p: any) => p.id === requestedPlanId) : undefined) ||
+    config.plans[0];
+
+  if (!plan || Number(plan.price) <= 0) {
+    throw new ValidationError('Invalid premium subscription plan');
+  }
+
+  const amount = Number(plan.price);
+  const durationDays = Number(plan.durationDays) || 30;
+  const planId = String(plan.id || '1_MONTH');
+  const planName = String(plan.name || 'Premium Blue Tick');
+  const referenceId = `atm_rzp_bt_${vendor.id.slice(-8)}_${Date.now().toString(36)}`;
+
+  const rzpLink = await createRazorpayPaymentLink({
+    referenceId,
+    amount,
+    purpose: `Premium Blue Tick - ${planName} (${vendor.shopName})`,
+    customerPhone: normalizeCustomerPhone(vendor.phone),
+    customerEmail: vendor.email?.includes('@') ? vendor.email : 'vendor@alltimemarket.in',
+    customerName: (vendor.shopName || 'All Time Market Vendor').slice(0, 80),
+    notes: {
+      kind: 'VENDOR_BLUE_TICK',
+      vendorId: vendor.id,
+      planId,
+      planName,
+      durationDays: String(durationDays),
+      amount: String(amount),
+    },
+    expireMinutes: 30,
+  });
+
+  return {
+    linkId: rzpLink.id,
+    referenceId,
+    linkUrl: rzpLink.short_url,
+    status: rzpLink.status,
+    amount,
+    planId,
+    planName,
+    durationDays,
+    expiresAt: rzpLink.expire_by ? new Date(rzpLink.expire_by * 1000).toISOString() : null,
+  };
+}
+
+export async function verifyRazorpayPremiumLink(expectedVendorId: string | undefined, linkId: string) {
+  const cleanLinkId = (linkId || '').trim();
+  if (!cleanLinkId) {
+    throw new ValidationError('Payment link ID is required');
+  }
+
+  const existingPromise = inFlightRazorpayVerifications.get(cleanLinkId);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const task = (async () => {
+    const existingApproved = await prisma.vendorVerificationRequest.findFirst({
+      where: { utrNumber: cleanLinkId, status: 'APPROVED' },
+    });
+    if (existingApproved) {
+      if (expectedVendorId && existingApproved.vendorId !== expectedVendorId) {
+        throw new ForbiddenError('This payment does not belong to your vendor account');
+      }
+      return {
+        verified: true,
+        alreadyProcessed: true,
+        status: 'PAID',
+        linkId: cleanLinkId,
+        request: existingApproved,
+        expiresAt: existingApproved.expiresAt,
+      };
+    }
+
+    const rzpLink = await getRazorpayPaymentLink(cleanLinkId);
+    const notes = rzpLink.notes || {};
+    const resolvedVendorId = notes.vendorId || expectedVendorId;
+
+    if (expectedVendorId && notes.vendorId && notes.vendorId !== expectedVendorId) {
+      throw new ForbiddenError('This payment link belongs to a different account');
+    }
+    if (!resolvedVendorId) {
+      throw new ValidationError('Vendor metadata missing on payment link');
+    }
+
+    const amountPaidPaise = Number(rzpLink.amount_paid || 0);
+    const expectedPaise = Number(rzpLink.amount || 0);
+
+    if (rzpLink.status !== 'paid' || amountPaidPaise < expectedPaise) {
+      return {
+        verified: false,
+        alreadyProcessed: false,
+        status: String(rzpLink.status).toUpperCase(),
+        linkId: rzpLink.id,
+        linkUrl: rzpLink.short_url,
+        amountPaid: amountPaidPaise / 100,
+      };
+    }
+
+    const [vendor, config] = await Promise.all([
+      prisma.vendor.findUnique({ where: { id: resolvedVendorId } }),
+      getPremiumConfig(),
+    ]);
+    if (!vendor) throw new NotFoundError('Vendor not found');
+
+    const matchedPlan = notes.planId
+      ? config.plans.find((p: any) => p.id === notes.planId)
+      : undefined;
+    const planId = notes.planId || matchedPlan?.id || '1_MONTH';
+    const planName = notes.planName || matchedPlan?.name || 'Premium Blue Tick';
+    const durationDays = Number(notes.durationDays) || Number(matchedPlan?.durationDays) || 30;
+    const paidAmount = amountPaidPaise / 100 || Number(matchedPlan?.price) || expectedPaise / 100;
+
+    const capturedPay =
+      rzpLink.payments?.find((p) => p.status === 'captured') || rzpLink.payments?.[0];
+    const payRef = capturedPay?.payment_id || rzpLink.id;
+
+    const now = new Date();
+    const txResult = await prisma.$transaction(async (tx) => {
+      const raceExisting = await tx.vendorVerificationRequest.findFirst({
+        where: { utrNumber: cleanLinkId, status: 'APPROVED' },
+      });
+      if (raceExisting) {
+        return { request: raceExisting, newlyActivated: false };
+      }
+
+      const expiresAt = calculateSubscriptionExpiresAt(vendor, durationDays, now);
+
+      const created = await tx.vendorVerificationRequest.create({
+        data: {
+          vendorId: vendor.id,
+          planId,
+          planName,
+          amount: paidAmount,
+          durationDays,
+          upiId: 'RAZORPAY',
+          utrNumber: cleanLinkId,
+          screenshotUrl: `razorpay://payment/${payRef}`,
+          status: 'APPROVED',
+          adminNotes: `Auto-verified via Razorpay (pay_id: ${payRef})`,
+          reviewedBy: 'RAZORPAY_AUTO',
+          reviewedAt: now,
+          startsAt: now,
+          expiresAt,
+        },
+      });
+
+      await tx.vendor.update({
+        where: { id: vendor.id },
+        data: {
+          isVerified: true,
+          premiumExpiresAt: expiresAt,
+          premiumPlanId: planId,
+        },
+      });
+
+      return { request: created, newlyActivated: true };
+    });
+
+    if (txResult.newlyActivated) {
+      await runPostActivationEffects(txResult.request);
+    }
+
+    return {
+      verified: true,
+      alreadyProcessed: !txResult.newlyActivated,
+      status: 'PAID',
+      linkId: cleanLinkId,
+      request: txResult.request,
+      expiresAt: txResult.request.expiresAt,
+    };
+  })();
+
+  inFlightRazorpayVerifications.set(cleanLinkId, task);
+  try {
+    return await task;
+  } finally {
+    inFlightRazorpayVerifications.delete(cleanLinkId);
   }
 }
 

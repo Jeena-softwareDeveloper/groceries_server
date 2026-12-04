@@ -254,6 +254,20 @@ vendorRoutes.post('/premium/cashfree-verify', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+vendorRoutes.post('/premium/razorpay-link', async (req, res, next) => {
+  try {
+    const { createRazorpayPremiumLink } = await import('../verification/verification.service.js');
+    sendSuccess(res, await createRazorpayPremiumLink(req.user!.sub, req.body?.planId), 201);
+  } catch (e) { next(e); }
+});
+
+vendorRoutes.post('/premium/razorpay-verify', async (req, res, next) => {
+  try {
+    const { verifyRazorpayPremiumLink } = await import('../verification/verification.service.js');
+    sendSuccess(res, await verifyRazorpayPremiumLink(req.user!.sub, req.body?.linkId));
+  } catch (e) { next(e); }
+});
+
 // ─── Customer Invite & Welcome Offer ──────────────────────────────────────────
 vendorRoutes.get('/invite', async (req, res, next) => {
   try {

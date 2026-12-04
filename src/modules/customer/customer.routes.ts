@@ -269,6 +269,37 @@ customerRoutes.post('/cart/coupon', ...auth, async (req, res, next) => {
 customerRoutes.delete('/cart/coupon', ...auth, async (req, res, next) => {
   try { sendSuccess(res, await svc.removeCartCoupon(req.user!.sub)); } catch (e) { next(e); }
 });
+customerRoutes.get('/payment-config', async (_req, res, next) => {
+  try {
+    const { getPublicPaymentConfig } = await import('../admin/settings/settings.service.js');
+    sendSuccess(res, await getPublicPaymentConfig());
+  } catch (e) { next(e); }
+});
+customerRoutes.post('/payments/razorpay/link', ...auth, async (req, res, next) => {
+  try {
+    const { createCustomerRazorpayLink } = await import('../payment/razorpay.service.js');
+    sendSuccess(
+      res,
+      await createCustomerRazorpayLink(req.user!.sub, {
+        addressId: String(req.body?.addressId ?? ''),
+        couponCode: req.body?.couponCode ? String(req.body.couponCode) : undefined,
+      }),
+      201,
+    );
+  } catch (e) { next(e); }
+});
+customerRoutes.post('/payments/razorpay/verify', ...auth, async (req, res, next) => {
+  try {
+    const { verifyCustomerRazorpayLink } = await import('../payment/razorpay.service.js');
+    sendSuccess(
+      res,
+      await verifyCustomerRazorpayLink(
+        req.user!.sub,
+        String(req.body?.linkId ?? req.body?.pendingCheckoutId ?? ''),
+      ),
+    );
+  } catch (e) { next(e); }
+});
 customerRoutes.post('/checkout', ...auth, async (req, res, next) => {
   try {
     const body = checkoutSchema.parse(req.body);

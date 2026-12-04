@@ -16,6 +16,7 @@ import { customerRoutes } from './modules/customer/customer.routes.js';
 import { configRoutes } from './modules/config/config.routes.js';
 import { sendError, sendSuccess } from './utils/response.js';
 import { verifyCashfreeWebhookSignature } from './lib/cashfree.js';
+import { verifyRazorpayWebhookSignature } from './lib/razorpay.js';
 import { swaggerSpec } from './docs/swagger.js';
 import path from 'path';
 import { getFileFromFTP } from './modules/upload/upload.controller.js';
@@ -103,6 +104,60 @@ export function createApp() {
     } catch (e) {
       return next(e);
     }
+  });
+
+  // Razorpay Payment Link Webhook (public, HMAC-SHA256 verified)
+  app.post('/api/v1/webhooks/razorpay', async (req, res, next) => {
+    try {
+      const signature = req.headers['x-razorpay-signature'] as string | undefined;
+      const rawBody = (req as express.Request & { rawBody?: string }).rawBody;
+
+      if (!verifyRazorpayWebhookSignature(signature, rawBody)) {
+        return sendError(res, 'INVALID_SIGNATURE', 'Invalid Razorpay webhook signature', 401);
+      }
+
+      const event = req.body?.event;
+      const plink = req.body?.payload?.payment_link?.entity;
+      if (event === 'payment_link.paid' && plink?.id) {
+        const kind = plink?.notes?.kind;
+        if (kind === 'VENDOR_BLUE_TICK') {
+          const { verifyRazorpayPremiumLink } = await import('./modules/verification/verification.service.js');
+          await verifyRazorpayPremiumLink(undefined, String(plink.id));
+        } else if (kind === 'CUSTOMER_ORDER') {
+          const { verifyCustomerRazorpayLink } = await import('./modules/payment/razorpay.service.js');
+          await verifyCustomerRazorpayLink(undefined, String(plink.id));
+        }
+      }
+
+      return sendSuccess(res, { received: true });
+    } catch (e) {
+      return next(e);
+    }
+  });
+
+  // HTTPS redirect bridge after Razorpay Payment Link completion -> returns cleanly into mobile app
+  app.get('/api/v1/webhooks/razorpay-callback', (req, res) => {
+    const linkId = String(req.query.razorpay_payment_link_id ?? '');
+    const status = String(req.query.razorpay_payment_link_status ?? '');
+    const deepLink = `districtmart://payment-callback?linkId=${encodeURIComponent(linkId)}&status=${encodeURIComponent(status)}`;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!DOCTYPE html>
+<html>
+  <head>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Returning to All Time Market...</title>
+    <style>
+      body { font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background: #f0fdf4; color: #14532d; text-align: center; padding: 24px; }
+      a { display: inline-block; margin-top: 16px; padding: 12px 24px; background: #16a34a; color: #fff; border-radius: 10px; text-decoration: none; font-weight: 700; }
+    </style>
+  </head>
+  <body>
+    <h2>Payment Processed</h2>
+    <p>Taking you back to All Time Market...</p>
+    <a href="${deepLink}">Return to App</a>
+    <script>window.location.href = ${JSON.stringify(deepLink)};</script>
+  </body>
+</html>`);
   });
 
   app.use((_req, res) => {

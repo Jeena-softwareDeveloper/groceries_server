@@ -1,4 +1,6 @@
 import { prisma } from '../../../lib/prisma.js';
+import { env } from '../../../config/env.js';
+import { getMaskedRazorpayKeyId, isRazorpayConfigured } from '../../../lib/razorpay.js';
 
 const DEFAULT_SETTINGS: Record<string, unknown> = {
   minOrderValue: 99,
@@ -9,7 +11,13 @@ const DEFAULT_SETTINGS: Record<string, unknown> = {
   deliveryFeePerKm: 10,
   supportEmail: '',
   supportPhone: '',
-  featureFlags: { wallet: false, cod: true, vendorApprovalRequired: true },
+  featureFlags: { wallet: true, cod: false, vendorApprovalRequired: true },
+  paymentConfig: {
+    razorpayEnabled: true,
+    codEnabled: false,
+    onlineOnly: true,
+    walletEnabled: true,
+  },
   minAppVersion: '0.1.0',
   playStoreUrl: '',
   premiumSeller: {
@@ -56,11 +64,57 @@ export async function getSettings() {
   for (const row of rows) {
     settings[row.key] = row.value;
   }
+  const pc = (settings.paymentConfig as Record<string, any>) || {};
+  const onlineOnly = Boolean(pc.onlineOnly ?? (pc.codEnabled === false));
+  settings.paymentConfig = {
+    razorpayEnabled: Boolean(pc.razorpayEnabled ?? true),
+    codEnabled: onlineOnly ? false : Boolean(pc.codEnabled ?? false),
+    onlineOnly,
+    walletEnabled: Boolean(pc.walletEnabled ?? true),
+  };
+  settings.razorpayEnvStatus = {
+    configured: isRazorpayConfigured(),
+    webhookConfigured: Boolean(env.RAZORPAY_WEBHOOK_SECRET?.trim()),
+    maskedKeyId: getMaskedRazorpayKeyId(),
+  };
   return settings;
 }
 
+export async function getPublicPaymentConfig() {
+  const settings = await getSettings();
+  const pc = (settings.paymentConfig as Record<string, any>) || {};
+  const onlineOnly = Boolean(pc.onlineOnly ?? true);
+  const codEnabled = onlineOnly ? false : Boolean(pc.codEnabled);
+  const razorpayEnvReady = isRazorpayConfigured();
+  return {
+    onlineOnly,
+    razorpayEnabled: Boolean(pc.razorpayEnabled ?? true) && razorpayEnvReady,
+    razorpaySettingEnabled: Boolean(pc.razorpayEnabled ?? true),
+    razorpayEnvConfigured: razorpayEnvReady,
+    codEnabled,
+    walletEnabled: Boolean(pc.walletEnabled ?? true),
+  };
+}
+
 export async function updateSettings(data: Record<string, unknown>) {
-  for (const [key, value] of Object.entries(data)) {
+  const payload = { ...data };
+  // Never persist Razorpay API keys/secrets in DB — always read from .env
+  delete payload.razorpayEnvStatus;
+  if (payload.paymentConfig && typeof payload.paymentConfig === 'object') {
+    const pc = { ...(payload.paymentConfig as Record<string, unknown>) };
+    delete pc.razorpayKeyId;
+    delete pc.razorpayKeySecret;
+    delete pc.webhookSecret;
+    const onlineOnly = Boolean(pc.onlineOnly);
+    const codEnabled = onlineOnly ? false : Boolean(pc.codEnabled);
+    pc.codEnabled = codEnabled;
+    payload.paymentConfig = pc;
+
+    const existingFlags = (payload.featureFlags as Record<string, unknown>) || {};
+    payload.featureFlags = { ...existingFlags, cod: codEnabled };
+  }
+
+  for (const [key, value] of Object.entries(payload)) {
     await prisma.appSetting.upsert({
       where: { key },
       create: { key, value: value as object },

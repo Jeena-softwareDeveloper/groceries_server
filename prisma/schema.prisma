@@ -3,8 +3,8 @@ generator client {
 }
 
 datasource db {
- provider = "sqlite"
- //provider = "postgresql"
+// provider = "sqlite"
+ provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -363,6 +363,7 @@ model Customer {
   referredVendorRequests VendorRequest[] @relation("CustomerReferredVendorRequests")
   referralCommissions    ReferralCommission[]
   walletWithdrawals      WalletWithdrawalRequest[]
+  pendingCheckouts       PendingCheckout[]
 
   staffId         String?
   referredByStaff Staff?           @relation("StaffReferredCustomers", fields: [staffId], references: [id])
@@ -464,6 +465,30 @@ model Payment {
   orders   Order[]
 
   @@index([customerId])
+}
+
+model PendingCheckout {
+  id              String   @id @default(cuid())
+  customerId      String
+  addressId       String
+  couponCode      String?
+  subtotal        Decimal
+  discount        Decimal  @default(0)
+  deliveryCharge  Decimal  @default(0)
+  tax             Decimal  @default(0)
+  grandTotal      Decimal
+  itemsJson       Json
+  razorpayLinkId  String?  @unique
+  razorpayOrderId String?
+  razorpayPayId   String?
+  status          String   @default("PENDING") // PENDING | PAID | EXPIRED | CANCELLED
+  paymentId       String?  @unique
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, status])
 }
 
 model Order {
