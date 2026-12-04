@@ -102,13 +102,19 @@ export async function upsertDraft(customerId: string, data: Record<string, unkno
     }
   }
 
-  // If no explicit referral code was entered, inherit from customer's staff relation
+  // If no explicit referral code was entered, inherit from customer's partner/staff referrer
   if (!cleanData.staffReferralCode && !cleanData.customerReferralCode) {
     const customer = await prisma.customer.findUnique({
       where: { id: customerId },
-      include: { referredByStaff: { select: { code: true } } }
+      include: {
+        referredByCustomer: { select: { id: true, referralCode: true } },
+        referredByStaff: { select: { code: true } },
+      },
     });
-    if (customer?.referredByStaff?.code) {
+    if (customer?.referredByCustomer && customer.referredByCustomer.id !== customerId) {
+      cleanData.referredByCustomerId = customer.referredByCustomer.id;
+      cleanData.customerReferralCode = customer.referredByCustomer.referralCode;
+    } else if (customer?.referredByStaff?.code) {
       cleanData.staffReferralCode = customer.referredByStaff.code;
     }
   }
@@ -316,13 +322,19 @@ export async function approveRequest(id: string, adminId: string) {
     resolvedStaffId = foundStaff?.id ?? null;
   }
 
-  // Fallback to customer's linked staff if request had no referral code
+  // Fallback to customer's linked partner customer or staff if request had no referral code
   if (!resolvedStaffId && !resolvedReferredByCustomerId) {
     const customer = await prisma.customer.findUnique({
       where: { id: req.customerId },
-      include: { referredByStaff: { select: { id: true, code: true } } }
+      include: {
+        referredByCustomer: { select: { id: true, referralCode: true } },
+        referredByStaff: { select: { id: true, code: true } },
+      },
     });
-    if (customer?.referredByStaff) {
+    if (customer?.referredByCustomer && customer.referredByCustomer.id !== req.customerId) {
+      resolvedReferredByCustomerId = customer.referredByCustomer.id;
+      customerRefCode = customer.referredByCustomer.referralCode;
+    } else if (customer?.referredByStaff) {
       resolvedStaffId = customer.referredByStaff.id;
       staffCode = customer.referredByStaff.code;
     }

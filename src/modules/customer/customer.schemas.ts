@@ -11,8 +11,9 @@ export const updateCartSchema = z.object({
 
 export const checkoutSchema = z.object({
   addressId: z.string().min(1, 'Address is required'),
-  paymentMethod: z.enum(['COD', 'RAZORPAY']).default('RAZORPAY'),
+  paymentMethod: z.enum(['COD', 'RAZORPAY', 'WALLET']).default('RAZORPAY'),
   couponCode: z.string().min(1).max(50).optional(),
+  useWallet: z.boolean().optional().default(false),
 });
 
 export const addressSchema = z.object({

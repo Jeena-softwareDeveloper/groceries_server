@@ -173,7 +173,7 @@ export async function verifyCustomerOtp(phone: string, otp: string, deviceName?:
     if (!customer.referralCode) {
       await ensureCustomerReferralCode(customer.id).catch(() => {});
     }
-    if (!customer.staffId && !customer.referredByVendorId) {
+    if (!customer.staffId && !customer.referredByVendorId && !customer.referredByCustomerId) {
       await applyReferralForCustomer(customer.id, staffReferralCode.trim()).catch(() => {});
     }
   }

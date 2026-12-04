@@ -602,7 +602,7 @@ export async function listVendorCustomers(vendorId: string, page = 1, limit = 20
 // ─── Finance ──────────────────────────────────────────────────────────────────
 
 export async function getVendorFinance(vendorId: string) {
-  const [totalRevenue, monthlyRevenue, orders] = await Promise.all([
+  const [totalRevenue, monthlyRevenue, orders, unsettledDelivered, vendorWallet, settlements] = await Promise.all([
     prisma.order.aggregate({
       where: { vendorId, status: 'DELIVERED' },
       _sum: { grandTotal: true },
@@ -617,13 +617,35 @@ export async function getVendorFinance(vendorId: string) {
       orderBy: { deliveredAt: 'desc' },
       take: 50,
     }),
+    prisma.order.findMany({
+      where: { vendorId, status: 'DELIVERED', settlementId: null },
+      select: { id: true, grandTotal: true },
+    }),
+    prisma.vendorWallet.findUnique({
+      where: { vendorId },
+      select: { balance: true, totalEarned: true },
+    }),
+    prisma.vendorSettlement.findMany({
+      where: { vendorId },
+      orderBy: { createdAt: 'desc' },
+      take: 15,
+    }),
   ]);
 
   const commissionRate = 0.05; // 5% platform commission
+  const gstOnCommissionRate = 0.18;
   const total = Number(totalRevenue._sum.grandTotal ?? 0);
   const monthly = Number(monthlyRevenue._sum.grandTotal ?? 0);
   const commission = total * commissionRate;
   const netRevenue = total - commission;
+
+  const claimableGross = unsettledDelivered.reduce((s, o) => s + Number(o.grandTotal), 0);
+  const claimableCommission = claimableGross * commissionRate;
+  const claimableGst = claimableCommission * gstOnCommissionRate;
+  const claimableNet = Math.max(0, claimableGross - claimableCommission - claimableGst);
+  const pendingClaimAmount = settlements
+    .filter((s) => s.status === 'PENDING')
+    .reduce((sum, s) => sum + Number(s.netAmount), 0);
 
   return {
     summary: {
@@ -631,8 +653,28 @@ export async function getVendorFinance(vendorId: string) {
       monthlyRevenue: monthly,
       commission,
       netRevenue,
-      pendingPayout: monthly * (1 - commissionRate), // simplified
+      pendingPayout: claimableNet,
+      walletBalance: Number(vendorWallet?.balance ?? 0),
+      totalSettledPaid: Number(vendorWallet?.totalEarned ?? 0),
+      claimableGross,
+      claimableNet,
+      claimableOrdersCount: unsettledDelivered.length,
+      pendingClaimAmount,
     },
+    settlements: settlements.map((s) => ({
+      id: s.id,
+      settlementNo: s.settlementNo,
+      totalOrders: s.totalOrders,
+      grossAmount: Number(s.grossAmount),
+      commissionAmount: Number(s.commissionAmount),
+      gstAmount: Number(s.gstAmount),
+      netAmount: Number(s.netAmount),
+      status: s.status,
+      bankReference: s.bankReference,
+      rejectionReason: s.rejectionReason,
+      createdAt: s.createdAt,
+      paidAt: s.paidAt,
+    })),
     transactions: orders.map((o) => ({
       reference: o.orderNumber,
       amount: Number(o.grandTotal),
@@ -640,6 +682,44 @@ export async function getVendorFinance(vendorId: string) {
       net: Number(o.grandTotal) * (1 - commissionRate),
       date: o.deliveredAt ?? o.createdAt,
     })),
+  };
+}
+
+export async function claimVendorPayout(vendorId: string) {
+  const existingPending = await prisma.vendorSettlement.findFirst({
+    where: { vendorId, status: 'PENDING' },
+    select: { settlementNo: true, netAmount: true },
+  });
+  if (existingPending) {
+    throw new ValidationError(
+      `Settlement #${existingPending.settlementNo} (₹${Number(existingPending.netAmount).toFixed(0)}) is already pending admin verification.`,
+    );
+  }
+
+  const { generateVendorSettlement } = await import('../settlement/settlement.service.js');
+  const settlement = await generateVendorSettlement(vendorId, new Date(0), new Date());
+
+  const { createAuditLog } = await import('../audit/audit.service.js');
+  createAuditLog({
+    actorType: 'VENDOR',
+    actorId: vendorId,
+    action: 'VENDOR_PAYOUT_CLAIMED',
+    entityType: 'SETTLEMENT',
+    entityId: settlement.id,
+    details: {
+      settlementNo: settlement.settlementNo,
+      totalOrders: settlement.totalOrders,
+      grossAmount: Number(settlement.grossAmount),
+      netAmount: Number(settlement.netAmount),
+    },
+  }).catch(() => {});
+
+  return {
+    ...settlement,
+    grossAmount: Number(settlement.grossAmount),
+    commissionAmount: Number(settlement.commissionAmount),
+    gstAmount: Number(settlement.gstAmount),
+    netAmount: Number(settlement.netAmount),
   };
 }
 

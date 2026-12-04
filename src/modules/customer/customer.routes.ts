@@ -283,6 +283,7 @@ customerRoutes.post('/payments/razorpay/link', ...auth, async (req, res, next) =
       await createCustomerRazorpayLink(req.user!.sub, {
         addressId: String(req.body?.addressId ?? ''),
         couponCode: req.body?.couponCode ? String(req.body.couponCode) : undefined,
+        useWallet: Boolean(req.body?.useWallet),
       }),
       201,
     );
@@ -300,10 +301,42 @@ customerRoutes.post('/payments/razorpay/verify', ...auth, async (req, res, next)
     );
   } catch (e) { next(e); }
 });
+customerRoutes.post('/payments/razorpay/order', ...auth, async (req, res, next) => {
+  try {
+    const { createCustomerRazorpayOrder } = await import('../payment/razorpay.service.js');
+    sendSuccess(
+      res,
+      await createCustomerRazorpayOrder(req.user!.sub, {
+        addressId: String(req.body?.addressId ?? ''),
+        couponCode: req.body?.couponCode ? String(req.body.couponCode) : undefined,
+        useWallet: Boolean(req.body?.useWallet),
+      }),
+      201,
+    );
+  } catch (e) { next(e); }
+});
+customerRoutes.post('/payments/razorpay/verify-order', ...auth, async (req, res, next) => {
+  try {
+    const { verifyCustomerRazorpayOrderSignature } = await import('../payment/razorpay.service.js');
+    sendSuccess(
+      res,
+      await verifyCustomerRazorpayOrderSignature(req.user!.sub, {
+        pendingCheckoutId: req.body?.pendingCheckoutId ? String(req.body.pendingCheckoutId) : undefined,
+        razorpay_order_id: String(req.body?.razorpay_order_id ?? ''),
+        razorpay_payment_id: String(req.body?.razorpay_payment_id ?? ''),
+        razorpay_signature: String(req.body?.razorpay_signature ?? ''),
+      }),
+    );
+  } catch (e) { next(e); }
+});
 customerRoutes.post('/checkout', ...auth, async (req, res, next) => {
   try {
     const body = checkoutSchema.parse(req.body);
-    sendSuccess(res, await svc.checkout(req.user!.sub, body.addressId, body.paymentMethod, body.couponCode), 201);
+    sendSuccess(
+      res,
+      await svc.checkout(req.user!.sub, body.addressId, body.paymentMethod, body.couponCode, body.useWallet),
+      201,
+    );
   } catch (e) { next(e); }
 });
 customerRoutes.get('/orders', ...auth, async (req, res, next) => {

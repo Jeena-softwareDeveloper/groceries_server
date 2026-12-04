@@ -6,6 +6,7 @@ import { env } from '../../config/env.js';
 import { randomBytes } from 'crypto';
 import { notifyNewOrderPlaced, sendNotification } from '../notification/notification.service.js';
 import { getPublicPaymentConfig } from '../admin/settings/settings.service.js';
+import { createAuditLog } from '../audit/audit.service.js';
 
 const memCartCoupons = new Map<string, string>();
 
@@ -1370,29 +1371,106 @@ export async function finalizeOrderPostCommit(orders: any[]) {
   }
 }
 
-// ─── Checkout (split orders per vendor) ────────────────────────────────────────
-export async function checkout(customerId: string, addressId: string, paymentMethod: 'COD' | 'RAZORPAY' = 'RAZORPAY', couponCode?: string) {
+export async function computeWalletSplit(customerId: string, grandTotal: number, useWallet?: boolean) {
+  if (!useWallet || grandTotal <= 0) {
+    return { walletAmount: 0, payableAmount: grandTotal };
+  }
   const paymentCfg = await getPublicPaymentConfig();
-  if (paymentMethod !== 'COD') {
+  if (!paymentCfg.walletEnabled) {
+    return { walletAmount: 0, payableAmount: grandTotal };
+  }
+  const wallet = await prisma.wallet.findUnique({
+    where: { customerId },
+    select: { balance: true },
+  });
+  const available = Math.max(0, Number(wallet?.balance ?? 0));
+  const walletAmount = Math.min(available, grandTotal);
+  const payableAmount = Math.max(0, Number((grandTotal - walletAmount).toFixed(2)));
+  return { walletAmount: Number(walletAmount.toFixed(2)), payableAmount };
+}
+
+export async function debitWalletForOrderInTx(
+  tx: Prisma.TransactionClient,
+  customerId: string,
+  walletAmount: number,
+  reference: string,
+  description: string,
+) {
+  if (walletAmount <= 0) return;
+  const updated = await tx.wallet.updateMany({
+    where: { customerId, balance: { gte: walletAmount } },
+    data: { balance: { decrement: walletAmount } },
+  });
+  if (updated.count === 0) {
+    throw new ValidationError('Insufficient wallet balance for order redemption');
+  }
+  const wallet = await tx.wallet.findUnique({ where: { customerId }, select: { id: true } });
+  if (wallet) {
+    await tx.walletTransaction.create({
+      data: {
+        walletId: wallet.id,
+        type: 'ORDER_DEBIT',
+        amount: -walletAmount,
+        description,
+        reference,
+      },
+    });
+  }
+}
+
+// ─── Checkout (split orders per vendor) ────────────────────────────────────────
+export async function checkout(
+  customerId: string,
+  addressId: string,
+  paymentMethod: 'COD' | 'RAZORPAY' | 'WALLET' = 'RAZORPAY',
+  couponCode?: string,
+  useWallet = false,
+) {
+  const paymentCfg = await getPublicPaymentConfig();
+  const prepared = await validateAndPrepareCartCheckout(customerId, addressId, couponCode);
+  const shouldUseWallet = paymentMethod === 'WALLET' || Boolean(useWallet);
+  const split = await computeWalletSplit(customerId, prepared.summary.grandTotal, shouldUseWallet);
+
+  if (paymentMethod === 'WALLET') {
+    if (!paymentCfg.walletEnabled) {
+      throw new ValidationError('Wallet payments are currently disabled by admin.');
+    }
+    if (split.payableAmount > 0) {
+      throw new ValidationError('Wallet balance is insufficient to cover full order. Please pay the remaining amount via Razorpay.');
+    }
+  } else if (paymentMethod === 'COD') {
+    if (paymentCfg.onlineOnly || !paymentCfg.codEnabled) {
+      throw new ValidationError('Cash on Delivery is disabled. Customers must complete payment online via Razorpay.');
+    }
+  } else {
     throw new ValidationError('For online payment, please complete checkout via Razorpay.');
   }
-  if (paymentCfg.onlineOnly || !paymentCfg.codEnabled) {
-    throw new ValidationError('Cash on Delivery is disabled. Customers must complete payment online via Razorpay.');
-  }
 
-  const prepared = await validateAndPrepareCartCheckout(customerId, addressId, couponCode);
-  const paymentRef = `pay_${randomBytes(8).toString('hex')}`;
+  const paymentRef = `${paymentMethod === 'WALLET' ? 'wal' : 'pay'}_${randomBytes(8).toString('hex')}`;
+  const isFullWallet = split.walletAmount > 0 && split.payableAmount === 0;
+  const resolvedMethod = isFullWallet ? 'WALLET' : split.walletAmount > 0 ? 'COD_WALLET' : 'COD';
+  const resolvedStatus = isFullWallet ? 'PAID' : 'PENDING';
 
   const result = await prisma.$transaction(async (tx) => {
     const payment = await tx.payment.create({
       data: {
         reference: paymentRef,
         customerId,
-        amount: prepared.summary.grandTotal,
-        method: 'COD',
-        status: 'PENDING',
+        amount: isFullWallet ? split.walletAmount : split.payableAmount,
+        method: resolvedMethod,
+        status: resolvedStatus,
       },
     });
+
+    if (split.walletAmount > 0) {
+      await debitWalletForOrderInTx(
+        tx,
+        customerId,
+        split.walletAmount,
+        paymentRef,
+        `Order payment via Wallet (${isFullWallet ? 'Full' : 'Partial'})`,
+      );
+    }
 
     const orders = await fulfillOrdersInTransaction(tx, {
       customerId,
@@ -1402,10 +1480,26 @@ export async function checkout(customerId: string, addressId: string, paymentMet
       couponRecord: prepared.couponRecord,
     });
 
-    return { payment, orders, summary: prepared.summary };
+    return { payment, orders, summary: { ...prepared.summary, walletUsed: split.walletAmount, payableAmount: split.payableAmount } };
   });
 
   await finalizeOrderPostCommit(result.orders);
+
+  createAuditLog({
+    actorType: 'CUSTOMER',
+    actorId: customerId,
+    action: isFullWallet ? 'ORDER_PAID_WALLET' : 'ORDER_PLACED_COD',
+    entityType: 'ORDER',
+    entityId: result.orders[0]?.id ?? result.payment.id,
+    details: {
+      paymentRef,
+      method: resolvedMethod,
+      grandTotal: prepared.summary.grandTotal,
+      walletUsed: split.walletAmount,
+      orderNumbers: result.orders.map((o: any) => o.orderNumber),
+    },
+  }).catch(() => {});
+
   return result;
 }
 // ─── Orders ────────────────────────────────────────────────────────────────────
@@ -1423,6 +1517,8 @@ export async function listCustomerOrders(customerId: string, page = 1, limit = 2
         grandTotal: true,
         createdAt: true,
         vendor: { select: { shopName: true } }, 
+        payment: { select: { status: true, method: true, amount: true, razorpayPayId: true } },
+        reviews: { take: 1, select: { id: true, rating: true, comment: true } },
         items: { select: { id: true, name: true, quantity: true, unitPrice: true, total: true } }
       }, 
       orderBy: { createdAt: 'desc' } 
@@ -1449,6 +1545,8 @@ export async function getOrder(customerId: string, orderId: string) {
       cancelledAt: true,
       vendor: { select: { shopName: true, logoUrl: true, address: true } },
       address: { select: { label: true, line1: true, city: true, pincode: true } },
+      payment: { select: { status: true, method: true, amount: true, razorpayPayId: true } },
+      reviews: { take: 1, select: { id: true, rating: true, comment: true, createdAt: true } },
       items: { select: { id: true, name: true, quantity: true, unitPrice: true, total: true, productId: true } }
     } 
   });
@@ -1621,11 +1719,58 @@ export async function removeWishlist(customerId: string, productId: string) {
 
 // ─── Reviews ───────────────────────────────────────────────────────────────────
 export async function createReview(customerId: string, orderId: string, rating: number, comment?: string, productId?: string) {
-  const order = await prisma.order.findFirst({ where: { id: orderId, customerId, status: 'DELIVERED' } });
+  const order = await prisma.order.findFirst({
+    where: { id: orderId, customerId, status: 'DELIVERED' },
+    include: { customer: { select: { name: true, phone: true } } },
+  });
   if (!order) throw new ValidationError('Can only review delivered orders');
   const existing = await prisma.review.findFirst({ where: { orderId, customerId } });
   if (existing) throw new ValidationError('Already reviewed');
-  return prisma.review.create({ data: { customerId, orderId, rating, comment, productId, vendorId: order.vendorId } });
+
+  const review = await prisma.$transaction(async (tx) => {
+    const created = await tx.review.create({
+      data: { customerId, orderId, rating, comment: comment?.trim() || null, productId, vendorId: order.vendorId },
+    });
+
+    const stats = await tx.review.aggregate({
+      where: { vendorId: order.vendorId },
+      _avg: { rating: true },
+      _count: true,
+    });
+
+    await tx.vendor.update({
+      where: { id: order.vendorId },
+      data: {
+        rating: Number((stats._avg.rating ?? rating).toFixed(2)),
+        ratingCount: stats._count,
+      },
+    });
+
+    return created;
+  });
+
+  await cacheDelPattern('home:feed:*');
+
+  const custLabel = order.customer?.name?.trim() || `Customer ••••${(order.customer?.phone || '').slice(-4)}`;
+  sendNotification({
+    vendorId: order.vendorId,
+    type: 'NEW_REVIEW',
+    title: `⭐ New ${rating}-Star Review Received!`,
+    body: `${custLabel} rated Order #${order.orderNumber}${comment?.trim() ? `: "${comment.trim().slice(0, 80)}"` : ''}`,
+    data: { orderId: order.id, reviewId: review.id, rating },
+  }).catch(() => {});
+
+  createAuditLog({
+    actorType: 'CUSTOMER',
+    actorId: customerId,
+    actorName: custLabel,
+    action: 'ORDER_REVIEWED',
+    entityType: 'ORDER',
+    entityId: order.id,
+    details: { reviewId: review.id, vendorId: order.vendorId, rating },
+  }).catch(() => {});
+
+  return review;
 }
 
 // ─── Bulk Enquiries / Quotes (IndiaMART Style) ─────────────────────────────────

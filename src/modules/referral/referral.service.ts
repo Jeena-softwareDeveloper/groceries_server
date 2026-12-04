@@ -4,6 +4,7 @@ import { NotFoundError, ValidationError } from '../../utils/errors.js';
 import { getSettings } from '../admin/settings/settings.service.js';
 import { sendNotification } from '../notification/notification.service.js';
 import { cacheDelPattern } from '../../lib/redis.js';
+import { createAuditLog } from '../audit/audit.service.js';
 
 export interface ReferralProgramSettings {
   enabled: boolean;
@@ -154,7 +155,7 @@ export async function applyReferralForCustomer(customerId: string, rawCode: stri
 
   const customer = await prisma.customer.findUnique({
     where: { id: customerId },
-    select: { id: true, name: true, phone: true, staffId: true, referredByVendorId: true },
+    select: { id: true, name: true, phone: true, staffId: true, referredByVendorId: true, referredByCustomerId: true },
   });
   if (!customer) throw new NotFoundError('Customer not found');
 
@@ -228,19 +229,80 @@ export async function applyReferralForCustomer(customerId: string, rawCode: stri
     };
   }
 
-  throw new ValidationError('Customer referral codes are for onboarding new shops during Vendor Registration');
+  if (resolved.kind === 'CUSTOMER') {
+    const referrer = resolved.customer;
+    if (referrer.id === customerId) {
+      throw new ValidationError('You cannot use your own referral code');
+    }
+    if (customer.referredByCustomerId) {
+      if (customer.referredByCustomerId === referrer.id) {
+        return {
+          kind: 'CUSTOMER' as const,
+          code: referrer.referralCode,
+          label: referrer.name || `Partner (${referrer.referralCode})`,
+          alreadyLinked: true,
+        };
+      }
+      throw new ValidationError('A friend or partner referral code is already applied to your account');
+    }
+
+    await prisma.customer.update({
+      where: { id: customerId },
+      data: { referredByCustomerId: referrer.id },
+    });
+
+    const friendLabel = customer.name?.trim() || `Customer ••••${customer.phone.slice(-4)}`;
+    const referrerLabel = referrer.name?.trim() || referrer.referralCode;
+
+    sendNotification({
+      customerId: referrer.id,
+      type: 'CUSTOMER_REFERRAL_JOINED',
+      title: '👥 New Friend Joined via Your Link!',
+      body: `${friendLabel} joined All Time Market using your code! If they register a store & recharge a plan, your wallet commission activates automatically.`,
+      data: { referredCustomerId: customerId },
+    }).catch(() => {});
+
+    sendNotification({
+      customerId,
+      type: 'CUSTOMER_REFERRAL_LINKED',
+      title: '🎁 Referral Code Linked!',
+      body: `You are connected with ${referrerLabel}. Welcome to All Time Market!`,
+      data: { referrerCustomerId: referrer.id, code: referrer.referralCode },
+    }).catch(() => {});
+
+    createAuditLog({
+      actorType: 'CUSTOMER',
+      actorId: customerId,
+      actorName: friendLabel,
+      action: 'CUSTOMER_REFERRAL_LINKED',
+      entityType: 'USER',
+      entityId: customerId,
+      details: { referrerCustomerId: referrer.id, code: referrer.referralCode },
+    }).catch(() => {});
+
+    return {
+      kind: 'CUSTOMER' as const,
+      code: referrer.referralCode,
+      label: referrerLabel,
+    };
+  }
+
+  throw new ValidationError('Referral code could not be applied');
 }
 
 export async function getCustomerReferralDashboard(customerId: string) {
   const referralCode = await ensureCustomerReferralCode(customerId);
   const settings = await getReferralSettings();
 
-  const [customer, wallet, referredVendors, referredRequests, commissions, withdrawals] = await Promise.all([
+  const [customer, wallet, referredVendors, referredRequests, referredCustomers, commissions, withdrawals] = await Promise.all([
     prisma.customer.findUnique({
       where: { id: customerId },
       select: {
         id: true,
         referralCode: true,
+        referredByCustomer: {
+          select: { id: true, name: true, referralCode: true },
+        },
         referredByVendor: {
           select: {
             id: true,
@@ -281,6 +343,22 @@ export async function getCustomerReferralDashboard(customerId: string) {
       where: { referredByCustomerId: customerId, status: { in: ['DRAFT', 'PENDING', 'MORE_INFO_REQUIRED', 'REJECTED'] } },
       select: { id: true, shopName: true, status: true, createdAt: true },
       orderBy: { createdAt: 'desc' },
+    }),
+    prisma.customer.findMany({
+      where: { referredByCustomerId: customerId },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        createdAt: true,
+        vendorRequests: {
+          take: 1,
+          orderBy: { createdAt: 'desc' },
+          select: { shopName: true, status: true },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
     }),
     prisma.referralCommission.findMany({
       where: { customerId },
@@ -350,12 +428,31 @@ export async function getCustomerReferralDashboard(customerId: string) {
     stats: {
       totalVendorsReferred: referredVendors.length + referredRequests.length,
       approvedVendorsCount: referredVendors.length,
+      referredFriendsCount: referredCustomers.length,
       activePayingVendors,
       totalCredited,
       upcomingSalary,
       totalScheduled,
       estimatedMonthlyFromActive,
     },
+    referredFriends: referredCustomers.map((fc) => {
+      const vr = fc.vendorRequests?.[0];
+      return {
+        id: fc.id,
+        name: fc.name || `User ••••${fc.phone.slice(-4)}`,
+        phoneMasked: `••••••${fc.phone.slice(-4)}`,
+        joinedAt: fc.createdAt,
+        vendorStatus: vr ? vr.status : null,
+        shopName: vr?.shopName || null,
+      };
+    }),
+    referredByPartner: customer?.referredByCustomer
+      ? {
+          id: customer.referredByCustomer.id,
+          name: customer.referredByCustomer.name || customer.referredByCustomer.referralCode,
+          code: customer.referredByCustomer.referralCode,
+        }
+      : null,
     referredVendors: referredVendors.map((v) => {
       const isPlanActive = Boolean(v.isVerified && (!v.premiumExpiresAt || new Date(v.premiumExpiresAt) > now));
       const sums = earnedByVendor.get(v.id) ?? { credited: 0, scheduled: 0 };
@@ -581,6 +678,23 @@ export async function handleVendorVerificationReferral(
     }).catch(() => {});
   }
 
+  createAuditLog({
+    actorType: 'SYSTEM',
+    action: settings.payoutMode === 'INSTANT' ? 'REFERRAL_COMMISSION_CREDITED' : 'REFERRAL_SALARY_SCHEDULED',
+    entityType: 'USER',
+    entityId: referrerId,
+    details: {
+      vendorId: vendor.id,
+      shopName: vendor.shopName,
+      planName: request.planName,
+      planAmount: planAmt,
+      commissionPct: pct,
+      totalCommission,
+      bonusDaysAdded,
+      installments,
+    },
+  }).catch(() => {});
+
   return { bonusDaysAdded, commissionTotal: totalCommission };
 }
 
@@ -673,6 +787,14 @@ export async function runMonthlySalaryPayouts(options?: { includeCurrentMonth?: 
         title: `💰 Monthly Salary Credited: ₹${updated.actualSum}!`,
         body: `Your partner commission of ₹${updated.actualSum} from ${uniqueShops.length} active shop${uniqueShops.length > 1 ? 's' : ''} (${shopPreview}) has been automatically added to your Wallet!`,
         data: { amount: updated.actualSum, shopsCount: uniqueShops.length },
+      }).catch(() => {});
+
+      createAuditLog({
+        actorType: 'SYSTEM',
+        action: 'MONTHLY_SALARY_DISBURSED',
+        entityType: 'USER',
+        entityId: customerId,
+        details: { amount: updated.actualSum, rowsCount: updated.count, shopsCount: uniqueShops.length },
       }).catch(() => {});
     }
   }
@@ -982,6 +1104,15 @@ export async function requestWalletWithdrawal(
     data: { withdrawalId: withdrawal.id, amount },
   }).catch(() => {});
 
+  createAuditLog({
+    actorType: 'CUSTOMER',
+    actorId: customerId,
+    action: 'WALLET_WITHDRAWAL_REQUESTED',
+    entityType: 'USER',
+    entityId: withdrawal.id,
+    details: { customerId, amount, upiId },
+  }).catch(() => {});
+
   return { ...withdrawal, amount: Number(withdrawal.amount) };
 }
 
@@ -1084,6 +1215,15 @@ export async function adminApproveWithdrawal(id: string, adminId: string, data: 
     data: { withdrawalId: row.id, amount: Number(row.amount) },
   }).catch(() => {});
 
+  createAuditLog({
+    actorType: 'SUPER_ADMIN',
+    actorId: adminId,
+    action: 'WALLET_WITHDRAWAL_APPROVED',
+    entityType: 'USER',
+    entityId: row.id,
+    details: { customerId: row.customerId, amount: Number(row.amount), upiId: row.upiId, transactionRef: data.transactionRef },
+  }).catch(() => {});
+
   return { ...updated, amount: Number(updated.amount) };
 }
 
@@ -1130,6 +1270,15 @@ export async function adminRejectWithdrawal(id: string, adminId: string, reason:
     title: '❌ Withdrawal Rejected & Refunded',
     body: `Your withdrawal of ₹${amount} was rejected (${reason || 'Check details'}). ₹${amount} has been refunded to your Wallet.`,
     data: { withdrawalId: row.id, amount },
+  }).catch(() => {});
+
+  createAuditLog({
+    actorType: 'SUPER_ADMIN',
+    actorId: adminId,
+    action: 'WALLET_WITHDRAWAL_REJECTED',
+    entityType: 'USER',
+    entityId: row.id,
+    details: { customerId: row.customerId, amount, reason },
   }).catch(() => {});
 
   return { ...updated, amount: Number(updated.amount) };

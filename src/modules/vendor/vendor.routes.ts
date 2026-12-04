@@ -120,6 +120,9 @@ vendorRoutes.get('/customers', async (req, res, next) => {
 vendorRoutes.get('/finance', async (req, res, next) => {
   try { sendSuccess(res, await svc.getVendorFinance(req.user!.sub)); } catch (e) { next(e); }
 });
+vendorRoutes.post('/finance/claim', async (req, res, next) => {
+  try { sendSuccess(res, await svc.claimVendorPayout(req.user!.sub), 201); } catch (e) { next(e); }
+});
 
 // ─── Notifications ────────────────────────────────────────────────────────────
 vendorRoutes.get('/notifications', async (req, res, next) => {
@@ -265,6 +268,27 @@ vendorRoutes.post('/premium/razorpay-verify', async (req, res, next) => {
   try {
     const { verifyRazorpayPremiumLink } = await import('../verification/verification.service.js');
     sendSuccess(res, await verifyRazorpayPremiumLink(req.user!.sub, req.body?.linkId));
+  } catch (e) { next(e); }
+});
+
+vendorRoutes.post('/premium/razorpay-order', async (req, res, next) => {
+  try {
+    const { createRazorpayPremiumOrder } = await import('../verification/verification.service.js');
+    sendSuccess(res, await createRazorpayPremiumOrder(req.user!.sub, req.body?.planId), 201);
+  } catch (e) { next(e); }
+});
+
+vendorRoutes.post('/premium/razorpay-verify-order', async (req, res, next) => {
+  try {
+    const { verifyRazorpayPremiumOrderSignature } = await import('../verification/verification.service.js');
+    sendSuccess(
+      res,
+      await verifyRazorpayPremiumOrderSignature(req.user!.sub, {
+        razorpay_order_id: String(req.body?.razorpay_order_id ?? ''),
+        razorpay_payment_id: String(req.body?.razorpay_payment_id ?? ''),
+        razorpay_signature: String(req.body?.razorpay_signature ?? ''),
+      }),
+    );
   } catch (e) { next(e); }
 });
 

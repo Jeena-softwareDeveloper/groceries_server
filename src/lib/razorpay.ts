@@ -24,8 +24,29 @@ export interface RazorpayPaymentLinkResponse {
   }>;
 }
 
+export interface RazorpayOrderResponse {
+  id: string;
+  amount: number; // paise
+  currency: string;
+  receipt?: string;
+  status: string;
+  notes?: Record<string, string>;
+}
+
 export function isRazorpayConfigured(): boolean {
   return Boolean(env.RAZORPAY_KEY_ID?.trim() && env.RAZORPAY_KEY_SECRET?.trim());
+}
+
+export function getPublicRazorpayKeyId(): string {
+  const key = env.RAZORPAY_KEY_ID?.trim();
+  if (!key) {
+    throw new AppError(
+      'PAYMENT_GATEWAY_NOT_CONFIGURED',
+      'Razorpay Key ID is not configured in server .env',
+      503,
+    );
+  }
+  return key;
 }
 
 export function getMaskedRazorpayKeyId(): string | null {
@@ -156,6 +177,62 @@ export async function getRazorpayPaymentLink(linkId: string): Promise<RazorpayPa
     throw new ValidationError('Razorpay payment link ID is required');
   }
   return razorpayRequest<RazorpayPaymentLinkResponse>(`/payment_links/${encodeURIComponent(clean)}`, {
+    method: 'GET',
+  });
+}
+
+export function verifyRazorpayPaymentSignature(params: {
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  razorpaySignature: string;
+}): boolean {
+  const secret = env.RAZORPAY_KEY_SECRET?.trim();
+  const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = params;
+  if (!secret || !razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+    return false;
+  }
+  const computed = crypto
+    .createHmac('sha256', secret)
+    .update(`${razorpayOrderId.trim()}|${razorpayPaymentId.trim()}`)
+    .digest('hex');
+
+  const sigBuf = Buffer.from(razorpaySignature.trim());
+  const compBuf = Buffer.from(computed);
+  if (sigBuf.length !== compBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(sigBuf, compBuf);
+}
+
+export async function createRazorpayOrder(payload: {
+  amount: number; // in INR
+  receipt: string;
+  notes?: Record<string, string>;
+}): Promise<RazorpayOrderResponse> {
+  if (!Number.isFinite(payload.amount) || payload.amount <= 0) {
+    throw new ValidationError('Invalid payment amount');
+  }
+  const amountPaise = Math.round(payload.amount * 100);
+  if (amountPaise < 100) {
+    throw new ValidationError('Minimum online payment amount is ₹1');
+  }
+  return razorpayRequest<RazorpayOrderResponse>('/orders', {
+    method: 'POST',
+    body: JSON.stringify({
+      amount: amountPaise,
+      currency: 'INR',
+      receipt: payload.receipt.slice(0, 40),
+      ...(payload.notes ? { notes: payload.notes } : {}),
+    }),
+  });
+}
+
+export async function getRazorpayOrder(orderId: string): Promise<RazorpayOrderResponse> {
+  const clean = (orderId || '').trim();
+  if (!clean) {
+    throw new ValidationError('Razorpay order ID is required');
+  }
+  return razorpayRequest<RazorpayOrderResponse>(`/orders/${encodeURIComponent(clean)}`, {
     method: 'GET',
   });
 }

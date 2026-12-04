@@ -3,7 +3,7 @@ generator client {
 }
 
 datasource db {
-// provider = "sqlite"
+ //provider = "sqlite"
  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
@@ -355,21 +355,26 @@ model Customer {
   deviceLocations DeviceLocation[]
   enquiries       BulkEnquiry[]
 
-  referralCode           String?         @unique
-  referredByVendorId     String?
-  referredByVendor       Vendor?         @relation("VendorInvitedCustomers", fields: [referredByVendorId], references: [id], onDelete: SetNull)
-  vendorInviteRewarded   Boolean         @default(false)
-  referredVendors        Vendor[]        @relation("CustomerReferredVendors")
-  referredVendorRequests VendorRequest[] @relation("CustomerReferredVendorRequests")
-  referralCommissions    ReferralCommission[]
-  walletWithdrawals      WalletWithdrawalRequest[]
-  pendingCheckouts       PendingCheckout[]
+  referralCode             String?         @unique
+  referredByVendorId       String?
+  referredByVendor         Vendor?         @relation("VendorInvitedCustomers", fields: [referredByVendorId], references: [id], onDelete: SetNull)
+  vendorInviteRewarded     Boolean         @default(false)
+  referredByCustomerId     String?
+  referredByCustomer       Customer?       @relation("CustomerReferredCustomers", fields: [referredByCustomerId], references: [id], onDelete: SetNull)
+  referredCustomers        Customer[]      @relation("CustomerReferredCustomers")
+  customerReferralRewarded Boolean         @default(false)
+  referredVendors          Vendor[]        @relation("CustomerReferredVendors")
+  referredVendorRequests   VendorRequest[] @relation("CustomerReferredVendorRequests")
+  referralCommissions      ReferralCommission[]
+  walletWithdrawals        WalletWithdrawalRequest[]
+  pendingCheckouts         PendingCheckout[]
 
   staffId         String?
   referredByStaff Staff?           @relation("StaffReferredCustomers", fields: [staffId], references: [id])
 
   @@index([staffId])
   @@index([referredByVendorId])
+  @@index([referredByCustomerId])
 }
 
 model DeviceLocation {
@@ -477,6 +482,8 @@ model PendingCheckout {
   deliveryCharge  Decimal  @default(0)
   tax             Decimal  @default(0)
   grandTotal      Decimal
+  walletAmount    Decimal  @default(0)
+  payableAmount   Decimal  @default(0)
   itemsJson       Json
   razorpayLinkId  String?  @unique
   razorpayOrderId String?
