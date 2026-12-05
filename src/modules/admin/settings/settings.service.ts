@@ -6,6 +6,8 @@ const DEFAULT_SETTINGS: Record<string, unknown> = {
   minOrderValue: 99,
   taxPercent: 5,
   platformFee: 5,
+  settlementCommissionPct: 5,
+  settlementGstPct: 18,
   deliveryFee: 0,
   isDeliveryKmBased: false,
   deliveryFeePerKm: 10,
@@ -94,6 +96,15 @@ export async function getPublicPaymentConfig() {
     codEnabled,
     walletEnabled: Boolean(pc.walletEnabled ?? true),
   };
+}
+
+export async function getSettlementConfig() {
+  const settings = await getSettings();
+  const rawComm = Number(settings.settlementCommissionPct);
+  const rawGst = Number(settings.settlementGstPct);
+  const commissionPct = Number.isFinite(rawComm) ? Math.min(100, Math.max(0, rawComm)) : 5;
+  const gstPct = Number.isFinite(rawGst) ? Math.min(100, Math.max(0, rawGst)) : 18;
+  return { commissionPct, gstPct };
 }
 
 export async function updateSettings(data: Record<string, unknown>) {

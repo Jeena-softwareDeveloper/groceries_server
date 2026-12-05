@@ -2,6 +2,7 @@ import { prisma } from '../../lib/prisma.js';
 import { cacheDel, cacheDelPattern, cacheGet, cacheSet } from '../../lib/redis.js';
 import { ForbiddenError, NotFoundError, ValidationError } from '../../utils/errors.js';
 import { notifyOrderStatusChanged, sendNotification } from '../notification/notification.service.js';
+import { getSettlementConfig } from '../admin/settings/settings.service.js';
 
 const isPg = process.env.DATABASE_URL?.startsWith('postgres');
 const modeObj: any = isPg ? { mode: 'insensitive' } : {};
@@ -647,7 +648,7 @@ export async function listVendorCustomers(vendorId: string, page = 1, limit = 20
 // ─── Finance ──────────────────────────────────────────────────────────────────
 
 export async function getVendorFinance(vendorId: string) {
-  const [totalRevenue, monthlyRevenue, orders, unsettledDelivered, vendorWallet, settlements] = await Promise.all([
+  const [totalRevenue, monthlyRevenue, orders, unsettledDelivered, vendorWallet, settlements, settlementCfg] = await Promise.all([
     prisma.order.aggregate({
       where: { vendorId, status: 'DELIVERED' },
       _sum: { grandTotal: true },
@@ -681,10 +682,11 @@ export async function getVendorFinance(vendorId: string) {
       orderBy: { createdAt: 'desc' },
       take: 15,
     }),
+    getSettlementConfig(),
   ]);
 
-  const commissionRate = 0.05; // 5% platform commission
-  const gstOnCommissionRate = 0.18;
+  const commissionRate = settlementCfg.commissionPct / 100;
+  const gstOnCommissionRate = settlementCfg.gstPct / 100;
   const total = Number(totalRevenue._sum.grandTotal ?? 0);
   const monthly = Number(monthlyRevenue._sum.grandTotal ?? 0);
   const commission = total * commissionRate;
@@ -710,6 +712,8 @@ export async function getVendorFinance(vendorId: string) {
       totalRevenue: total,
       monthlyRevenue: monthly,
       commission,
+      commissionPct: settlementCfg.commissionPct,
+      gstPct: settlementCfg.gstPct,
       netRevenue,
       onlineCollected,
       codCollected,

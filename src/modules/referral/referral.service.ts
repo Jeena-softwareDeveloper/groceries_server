@@ -1050,17 +1050,48 @@ export async function updateVendorInviteOffer(
 
 export async function requestWalletWithdrawal(
   customerId: string,
-  payload: { amount: number; upiId: string; accountHolder?: string },
+  payload: {
+    amount: number;
+    payoutMethod?: 'UPI' | 'BANK';
+    upiId?: string;
+    accountHolder?: string;
+    bankName?: string;
+    accountNumber?: string;
+    ifscCode?: string;
+  },
 ) {
   const settings = await getReferralSettings();
   const amount = Math.round(Number(payload.amount));
-  const upiId = payload.upiId?.trim();
+  const payoutMethod = payload.payoutMethod === 'BANK' ? 'BANK' : 'UPI';
+  const upiId = payload.upiId?.trim() || null;
+  const accountHolder = payload.accountHolder?.trim() || null;
+  const bankName = payload.bankName?.trim() || null;
+  const accountNumber = payload.accountNumber?.replace(/\s+/g, '') || null;
+  const ifscCode = payload.ifscCode?.trim().toUpperCase() || null;
+
   if (!Number.isFinite(amount) || amount < settings.minWithdrawalAmount) {
     throw new ValidationError(`Minimum withdrawal amount is ₹${settings.minWithdrawalAmount}`);
   }
-  if (!upiId || !/^[\w.\-]{2,}@[a-zA-Z]{2,}$/.test(upiId)) {
-    throw new ValidationError('Enter a valid UPI ID (e.g. name@okaxis)');
+
+  if (payoutMethod === 'BANK') {
+    if (!accountHolder) throw new ValidationError('Account holder name is required');
+    if (!bankName) throw new ValidationError('Bank name is required');
+    if (!accountNumber || !/^\d{9,18}$/.test(accountNumber)) {
+      throw new ValidationError('Enter a valid 9 to 18 digit Bank Account Number');
+    }
+    if (!ifscCode || !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifscCode)) {
+      throw new ValidationError('Enter a valid 11-character IFSC code (e.g. SBIN0001234)');
+    }
+  } else {
+    if (!upiId || !/^[\w.\-]{2,}@[a-zA-Z]{2,}$/.test(upiId)) {
+      throw new ValidationError('Enter a valid UPI ID (e.g. name@okaxis)');
+    }
   }
+
+  const destinationLabel =
+    payoutMethod === 'BANK'
+      ? `${bankName} ••••${accountNumber!.slice(-4)} (${ifscCode})`
+      : upiId!;
 
   const withdrawal = await prisma.$transaction(async (tx) => {
     const updated = await tx.wallet.updateMany({
@@ -1083,8 +1114,12 @@ export async function requestWalletWithdrawal(
       data: {
         customerId,
         amount,
+        payoutMethod,
         upiId,
-        accountHolder: payload.accountHolder?.trim() || null,
+        accountHolder,
+        bankName,
+        accountNumber,
+        ifscCode,
         status: 'PENDING',
       },
     });
@@ -1094,7 +1129,10 @@ export async function requestWalletWithdrawal(
         walletId: wallet.id,
         type: 'WITHDRAWAL',
         amount: -amount,
-        description: `UPI Withdrawal Request (${upiId})`,
+        description:
+          payoutMethod === 'BANK'
+            ? `Bank Withdrawal Request (${destinationLabel})`
+            : `UPI Withdrawal Request (${upiId})`,
         reference: reqRow.id,
       },
     });
@@ -1106,7 +1144,7 @@ export async function requestWalletWithdrawal(
     customerId,
     type: 'WITHDRAWAL_REQUESTED',
     title: '📤 Withdrawal Request Submitted',
-    body: `Your request to withdraw ₹${amount} to ${upiId} has been received and is pending approval.`,
+    body: `Your request to withdraw ₹${amount} to ${destinationLabel} has been received and is pending approval.`,
     data: { withdrawalId: withdrawal.id, amount },
   }).catch(() => {});
 
@@ -1116,7 +1154,7 @@ export async function requestWalletWithdrawal(
     action: 'WALLET_WITHDRAWAL_REQUESTED',
     entityType: 'USER',
     entityId: withdrawal.id,
-    details: { customerId, amount, upiId },
+    details: { customerId, amount, payoutMethod, upiId, bankName, ifscCode },
   }).catch(() => {});
 
   return { ...withdrawal, amount: Number(withdrawal.amount) };
@@ -1213,11 +1251,16 @@ export async function adminApproveWithdrawal(id: string, adminId: string, data: 
     },
   });
 
+  const dest =
+    row.payoutMethod === 'BANK'
+      ? `${row.bankName || 'Bank'} ••••${row.accountNumber ? row.accountNumber.slice(-4) : ''}`
+      : row.upiId || 'UPI';
+
   sendNotification({
     customerId: row.customerId,
     type: 'WITHDRAWAL_APPROVED',
     title: `✅ Withdrawal Paid: ₹${Number(row.amount)}!`,
-    body: `₹${Number(row.amount)} has been sent to your UPI (${row.upiId})${data.transactionRef ? ` • Ref: ${data.transactionRef}` : ''}.`,
+    body: `₹${Number(row.amount)} has been sent to ${dest}${data.transactionRef ? ` • Ref: ${data.transactionRef}` : ''}.`,
     data: { withdrawalId: row.id, amount: Number(row.amount) },
   }).catch(() => {});
 
@@ -1227,7 +1270,14 @@ export async function adminApproveWithdrawal(id: string, adminId: string, data: 
     action: 'WALLET_WITHDRAWAL_APPROVED',
     entityType: 'USER',
     entityId: row.id,
-    details: { customerId: row.customerId, amount: Number(row.amount), upiId: row.upiId, transactionRef: data.transactionRef },
+    details: {
+      customerId: row.customerId,
+      amount: Number(row.amount),
+      payoutMethod: row.payoutMethod,
+      upiId: row.upiId,
+      bankName: row.bankName,
+      transactionRef: data.transactionRef,
+    },
   }).catch(() => {});
 
   return { ...updated, amount: Number(updated.amount) };

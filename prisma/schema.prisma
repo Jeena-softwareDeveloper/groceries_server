@@ -1063,8 +1063,12 @@ model WalletWithdrawalRequest {
   id             String    @id @default(cuid())
   customerId     String
   amount         Decimal
-  upiId          String
+  payoutMethod   String    @default("UPI") // UPI | BANK
+  upiId          String?
   accountHolder  String?
+  bankName       String?
+  accountNumber  String?
+  ifscCode       String?
   status         String    @default("PENDING") // PENDING | APPROVED | REJECTED
   adminRemarks   String?
   transactionRef String?

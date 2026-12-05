@@ -447,6 +447,12 @@ customerRoutes.post('/wallet/withdraw', ...auth, async (req, res, next) => {
     sendSuccess(res, await requestWalletWithdrawal(req.user!.sub, req.body), 201);
   } catch (e) { next(e); }
 });
+customerRoutes.get('/referrals/config', async (_req, res, next) => {
+  try {
+    const { getReferralSettings } = await import('../referral/referral.service.js');
+    sendSuccess(res, await getReferralSettings());
+  } catch (e) { next(e); }
+});
 customerRoutes.get('/referrals/dashboard', ...auth, async (req, res, next) => {
   try {
     const { getCustomerReferralDashboard } = await import('../referral/referral.service.js');
