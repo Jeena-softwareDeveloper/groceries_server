@@ -1,5 +1,5 @@
 import { prisma } from '../../lib/prisma.js';
-import { cacheDel, cacheDelPattern } from '../../lib/redis.js';
+import { cacheDel, cacheDelPattern, cacheGet, cacheSet } from '../../lib/redis.js';
 import { ForbiddenError, NotFoundError, ValidationError } from '../../utils/errors.js';
 import { notifyOrderStatusChanged, sendNotification } from '../notification/notification.service.js';
 
@@ -26,11 +26,17 @@ export async function getVendorProfile(vendorId: string) {
 export async function updateVendorProfile(vendorId: string, data: VendorProfileUpdate) {
   const allowed = ['shopName', 'description', 'logoUrl', 'bannerUrl', 'address', 'latitude', 'longitude', 'phone', 'districtId', 'areaId', 'minOrderValue', 'deliveryRadius', 'isOpen', 'operatingHours'];
   const filtered = Object.fromEntries(Object.entries(data).filter(([k]) => allowed.includes(k)));
-  return prisma.vendor.update({ where: { id: vendorId }, data: filtered });
+  const updated = await prisma.vendor.update({ where: { id: vendorId }, data: filtered });
+  await invalidateVendorCache(vendorId);
+  return updated;
 }
 
 
 export async function getVendorDashboard(vendorId: string) {
+  const dashCacheKey = `vendor:dash:${vendorId}`;
+  const cachedDash = await cacheGet<any>(dashCacheKey);
+  if (cachedDash) return cachedDash;
+
   const now = new Date();
 
   const todayStart = new Date(now); todayStart.setHours(0, 0, 0, 0);
@@ -73,6 +79,7 @@ export async function getVendorDashboard(vendorId: string) {
       include: {
         items: { include: { product: { select: { name: true } } } },
         customer: { select: { id: true, name: true, phone: true } },
+        payment: { select: { id: true, status: true, method: true, amount: true, razorpayPayId: true } },
       },
     }),
 
@@ -119,7 +126,7 @@ export async function getVendorDashboard(vendorId: string) {
   const statusMap = Object.fromEntries(ordersByStatus.map((s) => [s.status, s._count]));
   const productStatusMap = Object.fromEntries(productCounts.map((p) => [p.status, p._count]));
 
-  return {
+  const dashboardData = {
     sales: {
       today: Number(todaySalesAgg._sum.grandTotal ?? 0),
       todayOrders: todaySalesAgg._count,
@@ -159,6 +166,8 @@ export async function getVendorDashboard(vendorId: string) {
     lowStockItems,
     outOfStockItems,
   };
+  await cacheSet(dashCacheKey, dashboardData, 30);
+  return dashboardData;
 }
 
 // ─── Products ─────────────────────────────────────────────────────────────────
@@ -448,11 +457,13 @@ export async function adminDeleteProduct(productId: string) {
 export async function updateInventory(vendorId: string, productId: string, stock: number) {
   const product = await prisma.product.findFirst({ where: { id: productId, vendorId } });
   if (!product) throw new NotFoundError('Product not found');
-  return prisma.inventory.upsert({
+  const updated = await prisma.inventory.upsert({
     where: { productId },
     create: { productId, stock },
     update: { stock },
   });
+  await invalidateVendorCache(vendorId);
+  return updated;
 }
 
 export async function listInventory(vendorId: string, page = 1, limit = 20) {
@@ -491,6 +502,7 @@ export async function listVendorOrders(vendorId: string, status?: string, page =
         items: { include: { product: { select: { name: true, images: { where: { isPrimary: true }, take: 1 } } } } },
         customer: { select: { id: true, name: true, phone: true } },
         address: true,
+        payment: { select: { id: true, status: true, method: true, amount: true, razorpayPayId: true, reference: true } },
       },
       orderBy: { createdAt: 'desc' },
     }),
@@ -527,27 +539,60 @@ export async function updateOrderStatus(vendorId: string, orderId: string, statu
           });
         }
       }
-      return tx.order.update({
+      const updated = await tx.order.update({
         where: { id: orderId },
         data: {
           status: status as any,
           ...(status === 'CANCELLED' ? { cancelledAt: new Date() } : {}),
         },
       });
+      if (order.paymentId) {
+        const remainingActive = await tx.order.count({
+          where: { paymentId: order.paymentId, status: { notIn: ['CANCELLED', 'RETURNED'] } },
+        });
+        if (remainingActive === 0) {
+          await tx.payment.updateMany({
+            where: { id: order.paymentId, status: 'PENDING' },
+            data: { status: 'CANCELLED' },
+          });
+        }
+      }
+      return updated;
     });
     notifyOrderStatusChanged(res, status).catch((e) => console.error('[Notification Error]:', e));
     return res;
   }
 
-  const updatedOrder = await prisma.order.update({
-    where: { id: orderId },
-    data: {
-      status: status as 'PLACED' | 'CONFIRMED' | 'PACKED' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | 'CANCELLED' | 'RETURNED',
-      ...(status === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
-    },
+  const updatedOrder = await prisma.$transaction(async (tx) => {
+    const updated = await tx.order.update({
+      where: { id: orderId },
+      data: {
+        status: status as 'PLACED' | 'CONFIRMED' | 'PACKED' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | 'CANCELLED' | 'RETURNED',
+        ...(status === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
+      },
+    });
+
+    // When a COD/COD_WALLET order is delivered, mark Payment PAID once all sibling active orders are delivered
+    if (status === 'DELIVERED' && order.paymentId) {
+      const undeliveredSiblings = await tx.order.count({
+        where: {
+          paymentId: order.paymentId,
+          status: { notIn: ['DELIVERED', 'CANCELLED', 'RETURNED'] },
+        },
+      });
+      if (undeliveredSiblings === 0) {
+        await tx.payment.updateMany({
+          where: { id: order.paymentId, status: 'PENDING' },
+          data: { status: 'PAID' },
+        });
+      }
+    }
+
+    return updated;
   });
 
   notifyOrderStatusChanged(updatedOrder, status).catch((e) => console.error('[Notification Error]:', e));
+  await cacheDel(`vendor:dash:${vendorId}`);
   if (status === 'DELIVERED') {
     const { onCustomerOrderDeliveredForVendorInvite } = await import('../referral/referral.service.js');
     onCustomerOrderDeliveredForVendorInvite(updatedOrder.id).catch((e) =>
@@ -613,7 +658,13 @@ export async function getVendorFinance(vendorId: string) {
     }),
     prisma.order.findMany({
       where: { vendorId, status: 'DELIVERED' },
-      select: { orderNumber: true, grandTotal: true, deliveredAt: true, createdAt: true },
+      select: {
+        orderNumber: true,
+        grandTotal: true,
+        deliveredAt: true,
+        createdAt: true,
+        payment: { select: { method: true, status: true, razorpayPayId: true } },
+      },
       orderBy: { deliveredAt: 'desc' },
       take: 50,
     }),
@@ -647,12 +698,21 @@ export async function getVendorFinance(vendorId: string) {
     .filter((s) => s.status === 'PENDING')
     .reduce((sum, s) => sum + Number(s.netAmount), 0);
 
+  const onlineCollected = orders
+    .filter((o) => ['RAZORPAY', 'RAZORPAY_WALLET', 'WALLET'].includes(o.payment?.method ?? ''))
+    .reduce((sum, o) => sum + Number(o.grandTotal), 0);
+  const codCollected = orders
+    .filter((o) => ['COD', 'COD_WALLET'].includes(o.payment?.method ?? ''))
+    .reduce((sum, o) => sum + Number(o.grandTotal), 0);
+
   return {
     summary: {
       totalRevenue: total,
       monthlyRevenue: monthly,
       commission,
       netRevenue,
+      onlineCollected,
+      codCollected,
       pendingPayout: claimableNet,
       walletBalance: Number(vendorWallet?.balance ?? 0),
       totalSettledPaid: Number(vendorWallet?.totalEarned ?? 0),
@@ -680,6 +740,8 @@ export async function getVendorFinance(vendorId: string) {
       amount: Number(o.grandTotal),
       commission: Number(o.grandTotal) * commissionRate,
       net: Number(o.grandTotal) * (1 - commissionRate),
+      paymentMethod: o.payment?.method ?? null,
+      paymentStatus: o.payment?.status ?? null,
       date: o.deliveredAt ?? o.createdAt,
     })),
   };
@@ -828,7 +890,7 @@ export async function approveProductApproval(approvalId: string, adminId: string
 
     return updatedApproval;
   }).then(async (res) => {
-    await cacheDelPattern('home:feed:*');
+    await invalidateVendorCache(res.vendorId);
     sendNotification({
       vendorId: res.vendorId,
       type: 'PRODUCT_APPROVED',
@@ -984,8 +1046,14 @@ export async function updateVendorEnquiry(
 // ─── Cache ─────────────────────────────────────────────────────────────────────
 
 async function invalidateVendorCache(vendorId: string) {
-  await cacheDelPattern('home:feed:*');
-  await cacheDel(`shop:${vendorId}:products`);
+  await Promise.all([
+    cacheDelPattern('home:feed:*'),
+    cacheDelPattern('shops:base:*'),
+    cacheDel(`shop:detail:${vendorId}`),
+    cacheDelPattern(`shop:products:${vendorId}:*`),
+    cacheDel(`shop:${vendorId}:products`),
+    cacheDel(`vendor:dash:${vendorId}`),
+  ]);
 }
 
 export async function assertVendorAccess(userId: string, vendorId: string | null | undefined) {

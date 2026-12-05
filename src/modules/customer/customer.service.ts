@@ -382,23 +382,56 @@ export async function listPublicAreas(districtId: string) {
 }
 
 export async function listCategories() {
-  return prisma.category.findMany({
+  const cacheKey = 'categories:tree:v1';
+  const cached = await cacheGet<any[]>(cacheKey);
+  if (cached) return cached;
+
+  const categories = await prisma.category.findMany({
     where: { parentId: null, isActive: true },
     select: {
       id: true,
       name: true,
       imageUrl: true,
-      children: { 
-        where: { isActive: true }, 
+      children: {
+        where: { isActive: true },
         orderBy: { sortOrder: 'asc' },
-        select: { id: true, name: true, imageUrl: true, parentId: true }
-      }
+        select: { id: true, name: true, imageUrl: true, parentId: true },
+      },
     },
     orderBy: { sortOrder: 'asc' },
   });
+  await cacheSet(cacheKey, categories, 300);
+  return categories;
 }
 
-export async function listShops(districtIdInput?: string, areaId?: string, categoryId?: string, lat?: number, lng?: number) {
+const SHOP_LIST_SELECT = {
+  id: true,
+  shopName: true,
+  logoUrl: true,
+  bannerUrl: true,
+  rating: true,
+  minOrderValue: true,
+  address: true,
+  shopCategory: true,
+  isOpen: true,
+  areaId: true,
+  area: { select: { name: true, latitude: true, longitude: true } },
+  latitude: true,
+  longitude: true,
+  deliveryRadius: true,
+  isVerified: true,
+  premiumExpiresAt: true,
+} as const;
+
+export async function listShops(
+  districtIdInput?: string,
+  areaId?: string,
+  categoryId?: string,
+  lat?: number,
+  lng?: number,
+  page?: number,
+  limit?: number,
+) {
   const gps = hasCoords(lat, lng);
   const districtId = districtIdInput && districtIdInput !== 'default'
     ? districtIdInput
@@ -406,190 +439,123 @@ export async function listShops(districtIdInput?: string, areaId?: string, categ
       ? undefined
       : await resolveDistrictId(districtIdInput);
 
-  let categoryCondition: any = {};
-  if (categoryId) {
-    const category = await prisma.category.findFirst({
-      where: {
-        OR: [
-          { id: categoryId },
-          { slug: categoryId },
-        ],
-      },
-      include: {
-        children: { select: { id: true, name: true, slug: true } },
-        parent: { select: { id: true, name: true, slug: true } },
-      },
-    });
+  const normalizedArea = areaId?.trim() || undefined;
+  const normalizedCategory = categoryId?.trim() || undefined;
+  const baseCacheKey = `shops:base:${districtId ?? 'all'}:${normalizedArea ?? 'all'}:${normalizedCategory ?? 'all'}`;
 
-    if (category) {
-      const children = category.children || [];
-      const allCatIds = [category.id, ...children.map((c) => c.id)];
-      const allCatNames = [category.name, ...children.map((c) => c.name)].filter(Boolean);
-      const allCatSlugs = [category.slug, ...children.map((c) => c.slug)].filter(Boolean);
+  let baseVendors = await cacheGet<any[]>(baseCacheKey);
 
-      // Build dynamic shopCategory filters directly from the database category and its subcategories
-      const shopCategoryFilters: any[] = [
-        { shopCategory: { in: allCatNames } },
-        { shopCategory: { in: allCatSlugs } },
-        { shopCategory: category.id },
-      ];
+  if (!baseVendors) {
+    let categoryFilterWhere: any = undefined;
 
-      // Dynamically extract words/tokens from database category names (length >= 3)
-      // so any partial match or variations work without hardcoding any specific category name
-      const dynamicTokens = new Set<string>();
-      allCatNames.forEach((catName) => {
-        const tokens = catName.split(/[\s&,/\\-]+/).map((t) => t.trim()).filter((t) => t.length >= 3);
-        tokens.forEach((t) => dynamicTokens.add(t));
-      });
-
-      for (const token of dynamicTokens) {
-        shopCategoryFilters.push({ shopCategory: { contains: token } });
-        shopCategoryFilters.push({ shopName: { contains: token } });
-        shopCategoryFilters.push({ description: { contains: token } });
-      }
-
-      // Also match vendors who registered under this category in VendorRequest (via customerId) even if they haven't uploaded products yet
-      const matchingRequests = await prisma.vendorRequest.findMany({
+    if (normalizedCategory) {
+      const category = await prisma.category.findFirst({
         where: {
-          OR: [
-            { shopCategory: { in: allCatNames } },
-            { shopCategory: { in: allCatSlugs } },
-            ...Array.from(dynamicTokens).map((token) => ({ shopCategory: { contains: token } })),
-            ...Array.from(dynamicTokens).map((token) => ({ description: { contains: token } })),
-          ],
+          OR: [{ id: normalizedCategory }, { slug: normalizedCategory }],
         },
-        select: { customerId: true },
+        select: {
+          id: true,
+          name: true,
+          slug: true,
+          children: { select: { id: true, name: true, slug: true } },
+        },
       });
-      const matchingCustomerIds = matchingRequests.map((r) => r.customerId).filter(Boolean);
-      if (matchingCustomerIds.length > 0) {
-        shopCategoryFilters.push({ customerId: { in: matchingCustomerIds } });
-      }
 
-      categoryCondition = {
+      const allCatIds = category
+        ? [category.id, ...(category.children || []).map((c) => c.id)]
+        : [normalizedCategory];
+      const matchNamesOrSlugs = category
+        ? Array.from(
+            new Set(
+              [
+                category.id,
+                category.name,
+                category.slug,
+                ...(category.children || []).flatMap((c) => [c.id, c.name, c.slug]),
+              ].filter(Boolean) as string[],
+            ),
+          )
+        : [normalizedCategory];
+
+      // Single indexed query on Product to discover all vendors with active products in this category
+      const catProductVendors = await prisma.product.findMany({
+        where: {
+          status: { in: ['PUBLISHED', 'APPROVED'] },
+          isActive: true,
+          OR: [{ categoryId: { in: allCatIds } }, { subCategoryId: { in: allCatIds } }],
+        },
+        select: { vendorId: true },
+        distinct: ['vendorId'],
+      });
+      const vendorIdsWithProducts = catProductVendors.map((p) => p.vendorId);
+
+      categoryFilterWhere = {
         OR: [
-          // 1. Vendor has published or approved products in this category or child subcategories
-          {
-            products: {
-              some: {
-                OR: [
-                  { categoryId: { in: allCatIds } },
-                  { subCategoryId: { in: allCatIds } },
-                ],
-                status: { in: ['PUBLISHED', 'APPROVED'] },
-                isActive: true,
-              },
-            },
-          },
-          // 2. Vendor belongs to category via shopCategory, shopName, description, or registration data
-          ...shopCategoryFilters,
-        ],
-      };
-    } else {
-      categoryCondition = {
-        OR: [
-          {
-            products: {
-              some: {
-                OR: [
-                  { categoryId },
-                  { subCategoryId: categoryId },
-                ],
-                status: { in: ['PUBLISHED', 'APPROVED'] },
-                isActive: true,
-              },
-            },
-          },
-          { shopCategory: categoryId },
+          ...(vendorIdsWithProducts.length > 0 ? [{ id: { in: vendorIdsWithProducts } }] : []),
+          { shopCategory: { in: matchNamesOrSlugs } },
         ],
       };
     }
-  }
 
-  let allVendors: any[] = await prisma.vendor.findMany({
-    where: {
-      status: 'APPROVED',
-      ...(districtId ? { districtId } : {}),
-      ...(categoryCondition.OR ? { OR: categoryCondition.OR } : {}),
-    } as any,
-    select: {
-      id: true,
-      shopName: true,
-      logoUrl: true,
-      bannerUrl: true,
-      rating: true,
-      minOrderValue: true,
-      address: true,
-      shopCategory: true,
-      areaId: true,
-      area: { select: { name: true, latitude: true, longitude: true } },
-      latitude: true,
-      longitude: true,
-      deliveryRadius: true,
-      isVerified: true,
-      premiumExpiresAt: true,
-      _count: { select: { products: { where: { status: { in: ['PUBLISHED', 'APPROVED'] }, isActive: true } } } },
-    } as any,
-    orderBy: { rating: 'desc' },
-  }) as any[];
-
-  // Fallback 1: If district filter produced 0 vendors, search vendors matching the category across any district
-  if (allVendors.length === 0 && districtId && categoryCondition.OR) {
-    allVendors = await prisma.vendor.findMany({
+    let rawVendors = await prisma.vendor.findMany({
       where: {
         status: 'APPROVED',
-        OR: categoryCondition.OR,
-      } as any,
-      select: {
-        id: true,
-        shopName: true,
-        logoUrl: true,
-        bannerUrl: true,
-        rating: true,
-        minOrderValue: true,
-        address: true,
-        shopCategory: true,
-        areaId: true,
-        area: { select: { name: true, latitude: true, longitude: true } },
-        latitude: true,
-        longitude: true,
-        deliveryRadius: true,
-        isVerified: true,
-        premiumExpiresAt: true,
-        _count: { select: { products: { where: { status: { in: ['PUBLISHED', 'APPROVED'] }, isActive: true } } } },
-      } as any,
+        ...(districtId ? { districtId } : {}),
+        ...(normalizedArea ? { areaId: normalizedArea } : {}),
+        ...(categoryFilterWhere ?? {}),
+      },
+      select: SHOP_LIST_SELECT,
       orderBy: { rating: 'desc' },
-    }) as any[];
+    });
+
+    // Fallback 1: If district filter produced 0 category vendors, check across all districts
+    if (rawVendors.length === 0 && districtId && categoryFilterWhere) {
+      rawVendors = await prisma.vendor.findMany({
+        where: {
+          status: 'APPROVED',
+          ...categoryFilterWhere,
+        },
+        select: SHOP_LIST_SELECT,
+        orderBy: { rating: 'desc' },
+      });
+    }
+
+    // Fallback 2: When no category filter is selected and district/area produced 0 vendors
+    if (rawVendors.length === 0 && !normalizedCategory) {
+      rawVendors = await prisma.vendor.findMany({
+        where: { status: 'APPROVED' },
+        select: SHOP_LIST_SELECT,
+        orderBy: { rating: 'desc' },
+      });
+    }
+
+    // Single batched groupBy for active product counts (eliminates N correlated subqueries)
+    const countMap: Record<string, number> = {};
+    if (rawVendors.length > 0) {
+      const grouped = await prisma.product.groupBy({
+        by: ['vendorId'],
+        where: {
+          vendorId: { in: rawVendors.map((v) => v.id) },
+          status: { in: ['PUBLISHED', 'APPROVED'] },
+          isActive: true,
+        },
+        _count: { _all: true },
+      });
+      for (const row of grouped) {
+        countMap[row.vendorId] = row._count._all;
+      }
+    }
+
+    baseVendors = rawVendors.map((v) => ({
+      ...v,
+      _count: { products: countMap[v.id] ?? 0 },
+    }));
+
+    await cacheSet(baseCacheKey, baseVendors, 90);
   }
 
-  // Fallback 2: ONLY when NO category filter is applied and district produced 0 vendors, show all approved vendors
-  if (allVendors.length === 0 && !categoryId) {
-    allVendors = await prisma.vendor.findMany({
-      where: {
-        status: 'APPROVED',
-      } as any,
-      select: {
-        id: true,
-        shopName: true,
-        logoUrl: true,
-        bannerUrl: true,
-        rating: true,
-        minOrderValue: true,
-        address: true,
-        shopCategory: true,
-        areaId: true,
-        area: { select: { name: true, latitude: true, longitude: true } },
-        latitude: true,
-        longitude: true,
-        deliveryRadius: true,
-        isVerified: true,
-        premiumExpiresAt: true,
-        _count: { select: { products: { where: { status: { in: ['PUBLISHED', 'APPROVED'] }, isActive: true } } } },
-      } as any,
-      orderBy: { rating: 'desc' },
-    }) as any[];
-  }
-
-  let processedVendors = allVendors.map((v: any) => {
+  const nowMs = Date.now();
+  const processedVendors = baseVendors.map((v: any) => {
     let distance: number | undefined;
     let inDeliveryRadius = true;
     const point = vendorLatLng(v);
@@ -597,7 +563,9 @@ export async function listShops(districtIdInput?: string, areaId?: string, categ
       distance = calculateDistance(lat!, lng!, point.lat, point.lng);
       inDeliveryRadius = distance <= Number(v.deliveryRadius ?? 5);
     }
-    const isVerified = Boolean(v.isVerified && (!v.premiumExpiresAt || new Date(v.premiumExpiresAt) > new Date()));
+    const isVerified = Boolean(
+      v.isVerified && (!v.premiumExpiresAt || new Date(v.premiumExpiresAt).getTime() > nowMs),
+    );
     return { ...v, isVerified, distance, inDeliveryRadius };
   });
 
@@ -605,35 +573,58 @@ export async function listShops(districtIdInput?: string, areaId?: string, categ
     processedVendors.sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
   }
 
+  if (limit && limit > 0) {
+    const resolvedPage = page && page > 0 ? page : 1;
+    const total = processedVendors.length;
+    const start = (resolvedPage - 1) * limit;
+    return {
+      items: processedVendors.slice(start, start + limit),
+      page: resolvedPage,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    };
+  }
+
   return processedVendors;
 }
 
 export async function getShop(vendorId: string, lat?: number, lng?: number) {
-  const vendor = await prisma.vendor.findFirst({
-    where: { id: vendorId, status: 'APPROVED' },
-    select: {
-      id: true,
-      shopName: true,
-      phone: true,
-      logoUrl: true,
-      bannerUrl: true,
-      rating: true,
-      ratingCount: true,
-      minOrderValue: true,
-      address: true,
-      fssaiNumber: true,
-      isOpen: true,
-      districtId: true,
-      deliveryRadius: true,
-      latitude: true,
-      longitude: true,
-      isVerified: true,
-      premiumExpiresAt: true,
-      area: { select: { name: true, latitude: true, longitude: true, district: { select: { name: true } } } },
-      reviews: { select: { id: true, rating: true, comment: true, createdAt: true, customer: { select: { name: true } } } },
-    },
-  });
-  if (!vendor) throw new NotFoundError('Shop not found');
+  const cacheKey = `shop:detail:${vendorId}`;
+  let vendor = await cacheGet<any>(cacheKey);
+
+  if (!vendor) {
+    vendor = await prisma.vendor.findFirst({
+      where: { id: vendorId, status: 'APPROVED' },
+      select: {
+        id: true,
+        shopName: true,
+        phone: true,
+        logoUrl: true,
+        bannerUrl: true,
+        rating: true,
+        ratingCount: true,
+        minOrderValue: true,
+        address: true,
+        fssaiNumber: true,
+        isOpen: true,
+        districtId: true,
+        deliveryRadius: true,
+        latitude: true,
+        longitude: true,
+        isVerified: true,
+        premiumExpiresAt: true,
+        area: { select: { name: true, latitude: true, longitude: true, district: { select: { name: true } } } },
+        reviews: {
+          select: { id: true, rating: true, comment: true, createdAt: true, customer: { select: { name: true } } },
+          orderBy: { createdAt: 'desc' },
+          take: 15,
+        },
+      },
+    });
+    if (!vendor) throw new NotFoundError('Shop not found');
+    await cacheSet(cacheKey, vendor, 120);
+  }
 
   let distance: number | undefined;
   let inDeliveryRadius = true;
@@ -652,6 +643,10 @@ export async function getShop(vendorId: string, lat?: number, lng?: number) {
 }
 
 export async function getShopProducts(vendorId: string, categoryId?: string) {
+  const cacheKey = `shop:products:${vendorId}:${categoryId || 'all'}`;
+  const cached = await cacheGet<any[]>(cacheKey);
+  if (cached) return cached;
+
   let categoryFilter: any = {};
   if (categoryId) {
     const category = await prisma.category.findFirst({
@@ -676,7 +671,7 @@ export async function getShopProducts(vendorId: string, categoryId?: string) {
     }
   }
 
-  return prisma.product.findMany({
+  const products = await prisma.product.findMany({
     where: {
       vendorId,
       status: { in: ['PUBLISHED', 'APPROVED'] },
@@ -699,6 +694,8 @@ export async function getShopProducts(vendorId: string, categoryId?: string) {
     },
     orderBy: { name: 'asc' },
   });
+  await cacheSet(cacheKey, products, 90);
+  return products;
 }
 
 export async function getProduct(productId: string, user?: { role: string; sub: string }) {
@@ -775,7 +772,16 @@ export async function getProduct(productId: string, user?: { role: string; sub: 
 }
 
 // ─── Product List ───────────────────────────────────────────────────────────────
-export async function listProducts(categoryId?: string, districtIdInput?: string, sort?: string, page = 1, limit = 20, lat?: number, lng?: number) {
+export async function listProducts(
+  categoryId?: string,
+  districtIdInput?: string,
+  sort?: string,
+  page = 1,
+  limit = 20,
+  lat?: number,
+  lng?: number,
+  excludeId?: string,
+) {
   const districtId = districtIdInput ? await resolveDistrictId(districtIdInput) : undefined;
   const skip = (page - 1) * limit;
   const orderBy: any =
@@ -819,6 +825,7 @@ export async function listProducts(categoryId?: string, districtIdInput?: string
   const where: any = {
     status: { in: ['PUBLISHED', 'APPROVED'] },
     isActive: true,
+    ...(excludeId ? { id: { not: excludeId } } : {}),
     ...(districtId
       ? { vendor: { districtId, status: 'APPROVED' } }
       : hasCoords(lat, lng)
@@ -866,7 +873,7 @@ export async function listProducts(categoryId?: string, districtIdInput?: string
     };
   });
 
-  if (hasCoords(lat, lng)) {
+  if (sort !== 'latest' && hasCoords(lat, lng)) {
     products.sort((a, b) => (a.vendor.distance ?? Infinity) - (b.vendor.distance ?? Infinity));
   }
 
@@ -1436,14 +1443,14 @@ export async function checkout(
       throw new ValidationError('Wallet payments are currently disabled by admin.');
     }
     if (split.payableAmount > 0) {
-      throw new ValidationError('Wallet balance is insufficient to cover full order. Please pay the remaining amount via Razorpay.');
+      throw new ValidationError('Wallet balance is insufficient to cover full order. Please pay the remaining amount online.');
     }
   } else if (paymentMethod === 'COD') {
     if (paymentCfg.onlineOnly || !paymentCfg.codEnabled) {
-      throw new ValidationError('Cash on Delivery is disabled. Customers must complete payment online via Razorpay.');
+      throw new ValidationError('Cash on Delivery is disabled. Customers must complete payment online.');
     }
   } else {
-    throw new ValidationError('For online payment, please complete checkout via Razorpay.');
+    throw new ValidationError('For online payment, please complete online checkout.');
   }
 
   const paymentRef = `${paymentMethod === 'WALLET' ? 'wal' : 'pay'}_${randomBytes(8).toString('hex')}`;
@@ -1568,10 +1575,22 @@ export async function cancelOrder(customerId: string, orderId: string, reason?: 
         data: { stock: { increment: item.quantity } },
       });
     }
-    return tx.order.update({
+    const cancelled = await tx.order.update({
       where: { id: orderId },
       data: { status: 'CANCELLED', cancelledAt: new Date(), cancelReason: reason },
     });
+    if (order.paymentId) {
+      const remainingActive = await tx.order.count({
+        where: { paymentId: order.paymentId, status: { notIn: ['CANCELLED', 'RETURNED'] } },
+      });
+      if (remainingActive === 0) {
+        await tx.payment.updateMany({
+          where: { id: order.paymentId, status: 'PENDING' },
+          data: { status: 'CANCELLED' },
+        });
+      }
+    }
+    return cancelled;
   });
 }
 // ─── Profile & Addresses ───────────────────────────────────────────────────────

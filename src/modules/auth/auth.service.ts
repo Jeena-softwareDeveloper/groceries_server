@@ -205,17 +205,63 @@ export async function loginVendor(email: string, password: string, deviceName?: 
   return issueTokens({ sub: vendor.id, role: 'VENDOR' }, deviceName, ipAddress, deviceId, deviceModel, osVersion);
 }
 
+function buildPhoneCandidates(rawPhone?: string | null): string[] {
+  if (!rawPhone) return [];
+  const trimmed = rawPhone.trim();
+  const digits = trimmed.replace(/\D/g, '');
+  const set = new Set<string>([trimmed]);
+  if (digits.length >= 10) {
+    const last10 = digits.slice(-10);
+    set.add(last10);
+    set.add(`+91${last10}`);
+    set.add(`91${last10}`);
+  }
+  return Array.from(set);
+}
+
+export async function findApprovedVendorForCustomer(customerId: string) {
+  const linked = await prisma.vendor.findFirst({
+    where: { customerId, status: 'APPROVED' },
+  });
+  if (linked) return linked;
+
+  const customer = await prisma.customer.findUnique({
+    where: { id: customerId },
+    select: { id: true, phone: true },
+  });
+  const phones = buildPhoneCandidates(customer?.phone);
+  if (phones.length === 0) return null;
+
+  const matched = await prisma.vendor.findFirst({
+    where: {
+      status: 'APPROVED',
+      OR: [{ customerId: null }, { customerId }],
+      phone: { in: phones },
+    },
+  });
+  if (!matched) return null;
+
+  if (!matched.customerId && customer?.id) {
+    await prisma.vendor
+      .update({ where: { id: matched.id }, data: { customerId: customer.id } })
+      .catch(() => {});
+    matched.customerId = customer.id;
+  }
+  return matched;
+}
+
 export async function switchToVendor(customerId: string, deviceName?: string, ipAddress?: string, deviceId?: string, deviceModel?: string, osVersion?: string) {
   // If called with a vendorId (user already has VENDOR token), resolve the actual customerId first
   const possibleVendor = await prisma.vendor.findUnique({
     where: { id: customerId },
-    select: { customerId: true },
+    select: { id: true, customerId: true },
   });
   const resolvedCustomerId = possibleVendor?.customerId ?? customerId;
 
-  const vendor = await prisma.vendor.findFirst({
-    where: { customerId: resolvedCustomerId, status: 'APPROVED' },
-  });
+  let vendor = possibleVendor && !possibleVendor.customerId
+    ? await prisma.vendor.findFirst({ where: { id: possibleVendor.id, status: 'APPROVED' } })
+    : await findApprovedVendorForCustomer(resolvedCustomerId);
+
   if (!vendor) {
     // Check if there's an approved vendor request without a vendor record (partial failure)
     const approvedReq = await prisma.vendorRequest.findFirst({ where: { customerId: resolvedCustomerId, status: 'APPROVED' } });
@@ -224,18 +270,59 @@ export async function switchToVendor(customerId: string, deviceName?: string, ip
     }
     throw new ForbiddenError('Not an approved vendor');
   }
-  
-  return issueTokens({ sub: vendor.id, role: 'VENDOR' }, deviceName, ipAddress, deviceId, deviceModel, osVersion);
+
+  const tokens = await issueTokens({ sub: vendor.id, role: 'VENDOR' }, deviceName, ipAddress, deviceId, deviceModel, osVersion);
+  return {
+    ...tokens,
+    user: {
+      id: vendor.id,
+      email: vendor.email,
+      name: vendor.shopName,
+      shopName: vendor.shopName,
+      phone: vendor.phone,
+      status: vendor.status,
+      isVerified: vendor.isVerified,
+      role: 'VENDOR' as const,
+      createdAt: vendor.createdAt,
+    },
+  };
 }
 
 export async function switchToCustomer(vendorId: string, deviceName?: string, ipAddress?: string, deviceId?: string, deviceModel?: string, osVersion?: string) {
   const vendor = await prisma.vendor.findUnique({
     where: { id: vendorId },
-    select: { customerId: true }
+    select: { id: true, customerId: true, phone: true },
   });
-  if (!vendor || !vendor.customerId) throw new ForbiddenError('No linked customer account found');
-  
-  return issueTokens({ sub: vendor.customerId, role: 'CUSTOMER' }, deviceName, ipAddress, deviceId, deviceModel, osVersion);
+  if (!vendor) throw new ForbiddenError('Vendor not found');
+
+  let customer = vendor.customerId
+    ? await prisma.customer.findUnique({ where: { id: vendor.customerId } })
+    : null;
+
+  if (!customer) {
+    const phones = buildPhoneCandidates(vendor.phone);
+    if (phones.length > 0) {
+      customer = await prisma.customer.findFirst({ where: { phone: { in: phones } } });
+      if (customer && !vendor.customerId) {
+        await prisma.vendor.update({ where: { id: vendor.id }, data: { customerId: customer.id } }).catch(() => {});
+      }
+    }
+  }
+
+  if (!customer) throw new ForbiddenError('No linked customer account found');
+
+  const tokens = await issueTokens({ sub: customer.id, role: 'CUSTOMER' }, deviceName, ipAddress, deviceId, deviceModel, osVersion);
+  return {
+    ...tokens,
+    user: {
+      id: customer.id,
+      phone: customer.phone,
+      email: customer.email,
+      name: customer.name,
+      role: 'CUSTOMER' as const,
+      createdAt: customer.createdAt,
+    },
+  };
 }
 
 export async function loginAdmin(email: string, password: string, deviceName?: string, ipAddress?: string, deviceId?: string, deviceModel?: string, osVersion?: string) {

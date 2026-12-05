@@ -10,6 +10,7 @@ import { analyticsRoutes, customersAdminRoutes, notificationsAdminRoutes, static
 import { vendorRequestAdminRoutes } from '../vendor-request/vendor-request.admin.routes.js';
 import { productApprovalAdminRoutes, offerApprovalAdminRoutes } from './product-approvals/product-approval.routes.js';
 import { settlementAdminRoutes } from './settlements/settlement.routes.js';
+import { paymentAdminRoutes } from './payments/payment.routes.js';
 import { auditAdminRoutes } from './audit/audit.routes.js';
 import { staffAdminRoutes } from './staffs/staff.routes.js';
 import { verificationAdminRoutes } from './verifications/verification.routes.js';
@@ -40,6 +41,7 @@ adminRoutes.use('/vendor-requests', vendorRequestAdminRoutes);
 adminRoutes.use('/product-approvals', productApprovalAdminRoutes);
 adminRoutes.use('/offer-approvals', offerApprovalAdminRoutes);
 adminRoutes.use('/settlements', settlementAdminRoutes);
+adminRoutes.use('/payments', paymentAdminRoutes);
 adminRoutes.use('/audit-logs', auditAdminRoutes);
 
 

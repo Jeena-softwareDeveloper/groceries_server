@@ -129,7 +129,25 @@ customerRoutes.get('/shops', async (req, res, next) => {
   try {
     const lat = req.query.lat ? parseFloat(req.query.lat as string) : undefined;
     const lng = req.query.lng ? parseFloat(req.query.lng as string) : undefined;
-    sendSuccess(res, await svc.listShops(req.query.districtId as string, req.query.areaId as string, req.query.categoryId as string, lat, lng));
+    const page = req.query.page ? Math.max(1, Number(req.query.page) || 1) : undefined;
+    const limit = req.query.limit ? Math.min(100, Math.max(1, Number(req.query.limit) || 12)) : undefined;
+    const result = await svc.listShops(
+      req.query.districtId as string,
+      req.query.areaId as string,
+      req.query.categoryId as string,
+      lat,
+      lng,
+      page,
+      limit,
+    );
+    if (Array.isArray(result)) {
+      return sendSuccess(res, result);
+    }
+    return sendSuccess(res, result.items, 200, {
+      page: result.page,
+      limit: result.limit,
+      total: result.total,
+    });
   } catch (e) { next(e); }
 });
 
@@ -216,10 +234,13 @@ customerRoutes.get('/shops/:id/products', async (req, res, next) => {
 });
 customerRoutes.get('/products', async (req, res, next) => {
   try {
-    const { categoryId, districtId, sort, page, limit, lat, lng } = req.query as Record<string, string>;
+    const { categoryId, districtId, sort, page, limit, lat, lng, excludeId } = req.query as Record<string, string>;
     const latitude = lat ? parseFloat(lat) : undefined;
     const longitude = lng ? parseFloat(lng) : undefined;
-    sendSuccess(res, await svc.listProducts(categoryId, districtId, sort, Number(page) || 1, Number(limit) || 20, latitude, longitude));
+    sendSuccess(
+      res,
+      await svc.listProducts(categoryId, districtId, sort, Number(page) || 1, Number(limit) || 20, latitude, longitude, excludeId),
+    );
   } catch (e) { next(e); }
 });
 customerRoutes.get('/products/:id', async (req, res, next) => {

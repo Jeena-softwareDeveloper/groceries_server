@@ -1,7 +1,7 @@
 import { prisma } from '../../lib/prisma.js';
 import { ForbiddenError, NotFoundError, ValidationError } from '../../utils/errors.js';
 import { getSettings } from '../admin/settings/settings.service.js';
-import { cacheDelPattern } from '../../lib/redis.js';
+import { cacheDel, cacheDelPattern } from '../../lib/redis.js';
 import { sendNotification } from '../notification/notification.service.js';
 import { createAuditLog } from '../audit/audit.service.js';
 import { env } from '../../config/env.js';
@@ -51,7 +51,11 @@ async function runPostActivationEffects(res: {
   amount: unknown;
   expiresAt: Date | null;
 }) {
-  await cacheDelPattern('home:feed:*');
+  await Promise.all([
+    cacheDelPattern('home:feed:*'),
+    cacheDelPattern('shops:base:*'),
+    cacheDel(`shop:detail:${res.vendorId}`),
+  ]);
   const expDateStr = res.expiresAt
     ? res.expiresAt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
     : '';
@@ -156,7 +160,11 @@ export async function getVendorPremiumStatus(vendorId: string) {
     });
     isVerified = false;
     isExpired = true;
-    await cacheDelPattern('home:feed:*');
+    await Promise.all([
+      cacheDelPattern('home:feed:*'),
+      cacheDelPattern('shops:base:*'),
+      cacheDel(`shop:detail:${vendorId}`),
+    ]);
   }
 
   let daysRemaining = 0;
@@ -939,6 +947,10 @@ export async function manageVendorSubscription(
       premiumExpiresAt: data.expiresAt ? new Date(data.expiresAt) : (data.isVerified ? vendor.premiumExpiresAt : null),
     },
   });
-  await cacheDelPattern('home:feed:*');
+  await Promise.all([
+    cacheDelPattern('home:feed:*'),
+    cacheDelPattern('shops:base:*'),
+    cacheDel(`shop:detail:${vendorId}`),
+  ]);
   return updated;
 }

@@ -2,6 +2,7 @@ import { prisma } from '../../lib/prisma.js';
 import { AppError, NotFoundError } from '../../utils/errors.js';
 import bcrypt from 'bcryptjs';
 import { sendNotification } from '../notification/notification.service.js';
+import { findApprovedVendorForCustomer } from '../auth/auth.service.js';
 
 type VendorRequestStatus = 'DRAFT' | 'PENDING' | 'MORE_INFO_REQUIRED' | 'APPROVED' | 'REJECTED';
 
@@ -12,12 +13,15 @@ export async function getMyRequest(customerId: string) {
     include: { district: { select: { id: true, name: true } }, area: { select: { id: true, name: true } } },
   });
 
-  // If request is not approved or doesn't exist, check if customer is linked to an approved vendor
+  // If request is not approved or doesn't exist, check linked or same-phone approved vendor
   if (!req || req.status !== 'APPROVED') {
-    const approvedVendor = await prisma.vendor.findFirst({
-      where: { customerId, status: 'APPROVED' },
-      include: { district: { select: { id: true, name: true } }, area: { select: { id: true, name: true } } }
-    });
+    const matchedVendor = await findApprovedVendorForCustomer(customerId);
+    const approvedVendor = matchedVendor
+      ? await prisma.vendor.findUnique({
+          where: { id: matchedVendor.id },
+          include: { district: { select: { id: true, name: true } }, area: { select: { id: true, name: true } } },
+        })
+      : null;
 
     if (approvedVendor) {
       if (req) {

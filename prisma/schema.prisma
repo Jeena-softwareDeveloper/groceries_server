@@ -131,7 +131,7 @@ model Vendor {
   coupons            Coupon[]
   reviews            Review[]
   notifications      Notification[]
-  settlement         VendorSettlement?
+  settlements        VendorSettlement[]
   wallet             VendorWallet?
   walletTransactions VendorWalletTransaction[]
   verificationRequests VendorVerificationRequest[]
@@ -142,6 +142,8 @@ model Vendor {
   @@index([areaId])
   @@index([districtId])
   @@index([status])
+  @@index([status, districtId, isVerified])
+  @@index([phone, status])
   @@index([districtId, status, isOpen])
   @@index([referredByCustomerId])
 }
@@ -277,6 +279,8 @@ model Product {
   @@index([status])
   @@index([sku])
   @@index([vendorId, status, isActive])
+  @@index([categoryId, status, isActive])
+  @@index([subCategoryId, status, isActive])
 }
 
 model ProductApproval {
@@ -915,7 +919,7 @@ model AuditLog {
 
 model VendorSettlement {
   id               String   @id @default(cuid())
-  vendorId         String   @unique
+  vendorId         String
   settlementNo     String   @unique
   periodStart      DateTime
   periodEnd        DateTime

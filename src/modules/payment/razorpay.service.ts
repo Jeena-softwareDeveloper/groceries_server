@@ -34,10 +34,10 @@ export async function createCustomerRazorpayLink(
 ) {
   const paymentCfg = await getPublicPaymentConfig();
   if (!paymentCfg.razorpaySettingEnabled) {
-    throw new ValidationError('Online payment via Razorpay is currently disabled by admin.');
+    throw new ValidationError('Online payment is currently disabled by admin.');
   }
   if (!isRazorpayConfigured()) {
-    throw new ValidationError('Razorpay credentials are not configured on the server (.env).');
+    throw new ValidationError('Online payment gateway is not configured on the server.');
   }
 
   const [customer, prepared] = await Promise.all([
@@ -188,8 +188,8 @@ async function finalizePendingCheckoutPayment(params: {
       title: `✅ Payment Confirmed (₹${Number(pending.grandTotal).toFixed(0)})`,
       body:
         Number(pending.walletAmount || 0) > 0
-          ? `Paid ₹${paidOnline.toFixed(0)} via Razorpay + ₹${Number(pending.walletAmount).toFixed(0)} from Wallet. Your order has been placed!`
-          : `Your online payment via Razorpay succeeded and your order has been placed!`,
+          ? `Paid ₹${paidOnline.toFixed(0)} online + ₹${Number(pending.walletAmount).toFixed(0)} from Wallet. Your order has been placed!`
+          : `Your online payment succeeded and your order has been placed!`,
       data: { razorpayOrderId, razorpayPayId },
     }).catch(() => {});
 
@@ -220,10 +220,10 @@ export async function createCustomerRazorpayOrder(
 ) {
   const paymentCfg = await getPublicPaymentConfig();
   if (!paymentCfg.razorpaySettingEnabled) {
-    throw new ValidationError('Online payment via Razorpay is currently disabled by admin.');
+    throw new ValidationError('Online payment is currently disabled by admin.');
   }
   if (!isRazorpayConfigured()) {
-    throw new ValidationError('Razorpay credentials are not configured on the server (.env).');
+    throw new ValidationError('Online payment gateway is not configured on the server.');
   }
 
   const [customer, prepared] = await Promise.all([

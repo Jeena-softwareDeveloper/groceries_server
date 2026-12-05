@@ -85,6 +85,9 @@ export async function listSettlements(vendorId?: string, status?: string, page =
       where,
       skip,
       take: limit,
+      include: {
+        vendor: { select: { id: true, shopName: true, phone: true, code: true } },
+      },
       orderBy: { createdAt: 'desc' },
     }),
     prisma.vendorSettlement.count({ where }),
@@ -94,46 +97,56 @@ export async function listSettlements(vendorId?: string, status?: string, page =
 }
 
 export async function approveSettlement(settlementId: string, adminId: string, bankReference?: string) {
-  const settlement = await prisma.vendorSettlement.findUnique({ where: { id: settlementId } });
-  if (!settlement) throw new NotFoundError('Settlement not found');
-  if (settlement.status !== 'PENDING') throw new ValidationError('Settlement is not in PENDING state.');
+  const existing = await prisma.vendorSettlement.findUnique({ where: { id: settlementId } });
+  if (!existing) throw new NotFoundError('Settlement not found');
+  if (existing.status !== 'PENDING') throw new ValidationError('Settlement is not in PENDING state.');
 
-  const updatedSettlement = await prisma.vendorSettlement.update({
-    where: { id: settlementId },
-    data: {
-      status: 'APPROVED',
-      bankReference: bankReference || `BANK-TXN-${Date.now()}`,
-      approvedBy: adminId,
-      approvedAt: new Date(),
-      paidAt: new Date(),
-    },
-  });
+  const resolvedRef = bankReference?.trim() || `BANK-TXN-${Date.now()}`;
+  const now = new Date();
 
-  // Update Vendor Wallet
-  const wallet = await prisma.vendorWallet.upsert({
-    where: { vendorId: settlement.vendorId },
-    create: {
-      vendorId: settlement.vendorId,
-      balance: settlement.netAmount,
-      totalEarned: settlement.netAmount,
-    },
-    update: {
-      balance: { increment: settlement.netAmount },
-      totalEarned: { increment: settlement.netAmount },
-    },
-  });
+  const updatedSettlement = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.vendorSettlement.updateMany({
+      where: { id: settlementId, status: 'PENDING' },
+      data: {
+        status: 'APPROVED',
+        bankReference: resolvedRef,
+        approvedBy: adminId,
+        approvedAt: now,
+        paidAt: now,
+      },
+    });
+    if (claimed.count === 0) {
+      throw new ValidationError('Settlement has already been processed.');
+    }
 
-  // Write Ledger Transaction
-  await prisma.vendorWalletTransaction.create({
-    data: {
-      vendorId: settlement.vendorId,
-      settlementId: settlement.id,
-      type: 'CREDIT',
-      amount: settlement.netAmount,
-      balanceAfter: wallet.balance,
-      description: `Settlement #${settlement.settlementNo} payout credited to wallet.`,
-      reference: bankReference || `BANK-TXN-${Date.now()}`,
-    },
+    const updated = await tx.vendorSettlement.findUnique({ where: { id: settlementId } });
+
+    const wallet = await tx.vendorWallet.upsert({
+      where: { vendorId: existing.vendorId },
+      create: {
+        vendorId: existing.vendorId,
+        balance: existing.netAmount,
+        totalEarned: existing.netAmount,
+      },
+      update: {
+        balance: { increment: existing.netAmount },
+        totalEarned: { increment: existing.netAmount },
+      },
+    });
+
+    await tx.vendorWalletTransaction.create({
+      data: {
+        vendorId: existing.vendorId,
+        settlementId: existing.id,
+        type: 'CREDIT',
+        amount: existing.netAmount,
+        balanceAfter: wallet.balance,
+        description: `Settlement #${existing.settlementNo} payout credited to wallet.`,
+        reference: resolvedRef,
+      },
+    });
+
+    return updated!;
   });
 
   await createAuditLog({
@@ -141,32 +154,46 @@ export async function approveSettlement(settlementId: string, adminId: string, b
     actorId: adminId,
     action: 'SETTLEMENT_APPROVED',
     entityType: 'SETTLEMENT',
-    entityId: settlement.id,
-    details: { netAmount: Number(settlement.netAmount), bankReference },
+    entityId: existing.id,
+    details: { netAmount: Number(existing.netAmount), bankReference: resolvedRef },
   });
 
   await sendNotification({
-    vendorId: settlement.vendorId,
+    vendorId: existing.vendorId,
     type: 'SETTLEMENT_PAID',
     title: '💸 Payout Credited!',
-    body: `Settlement #${settlement.settlementNo} of ₹${settlement.netAmount} has been approved and credited to your account.`,
+    body: `Settlement #${existing.settlementNo} of ₹${existing.netAmount} has been approved and credited to your account.`,
   });
 
   return updatedSettlement;
 }
 
 export async function rejectSettlement(settlementId: string, adminId: string, reason: string) {
-  const settlement = await prisma.vendorSettlement.findUnique({ where: { id: settlementId } });
-  if (!settlement) throw new NotFoundError('Settlement not found');
+  const existing = await prisma.vendorSettlement.findUnique({ where: { id: settlementId } });
+  if (!existing) throw new NotFoundError('Settlement not found');
+  if (existing.status !== 'PENDING') throw new ValidationError('Only pending settlements can be rejected.');
 
-  const updated = await prisma.vendorSettlement.update({
-    where: { id: settlementId },
-    data: {
-      status: 'REJECTED',
-      rejectionReason: reason,
-      approvedBy: adminId,
-      approvedAt: new Date(),
-    },
+  const updated = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.vendorSettlement.updateMany({
+      where: { id: settlementId, status: 'PENDING' },
+      data: {
+        status: 'REJECTED',
+        rejectionReason: reason,
+        approvedBy: adminId,
+        approvedAt: new Date(),
+      },
+    });
+    if (claimed.count === 0) {
+      throw new ValidationError('Settlement has already been processed.');
+    }
+
+    // Release delivered orders so the vendor can re-claim them in a future settlement
+    await tx.order.updateMany({
+      where: { settlementId },
+      data: { settlementId: null },
+    });
+
+    return tx.vendorSettlement.findUnique({ where: { id: settlementId } });
   });
 
   await createAuditLog({
@@ -174,7 +201,7 @@ export async function rejectSettlement(settlementId: string, adminId: string, re
     actorId: adminId,
     action: 'SETTLEMENT_REJECTED',
     entityType: 'SETTLEMENT',
-    entityId: settlement.id,
+    entityId: existing.id,
     details: { reason },
   });
 

@@ -1063,15 +1063,21 @@ export async function requestWalletWithdrawal(
   }
 
   const withdrawal = await prisma.$transaction(async (tx) => {
-    const wallet = await tx.wallet.findUnique({ where: { customerId } });
-    if (!wallet || Number(wallet.balance) < amount) {
+    const updated = await tx.wallet.updateMany({
+      where: { customerId, balance: { gte: amount } },
+      data: { balance: { decrement: amount } },
+    });
+    if (updated.count === 0) {
       throw new ValidationError('Insufficient wallet balance');
     }
 
-    await tx.wallet.update({
+    const wallet = await tx.wallet.findUnique({
       where: { customerId },
-      data: { balance: { decrement: amount } },
+      select: { id: true },
     });
+    if (!wallet) {
+      throw new ValidationError('Insufficient wallet balance');
+    }
 
     const reqRow = await tx.walletWithdrawalRequest.create({
       data: {
