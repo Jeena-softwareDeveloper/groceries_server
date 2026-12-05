@@ -1,7 +1,7 @@
 import { randomBytes } from 'crypto';
 import { prisma } from '../../lib/prisma.js';
 import { NotFoundError, ValidationError } from '../../utils/errors.js';
-import { getSettings } from '../admin/settings/settings.service.js';
+import { getPublicAppConfig } from '../admin/settings/settings.service.js';
 import { sendNotification } from '../notification/notification.service.js';
 import { cacheDelPattern } from '../../lib/redis.js';
 import { createAuditLog } from '../audit/audit.service.js';
@@ -17,36 +17,21 @@ export interface ReferralProgramSettings {
   vendorCustomerRewardType: 'BONUS_DAYS' | 'WALLET_CASH';
   vendorCustomerRewardValue: number;
   minWithdrawalAmount: number;
+  programTitle: string;
+  programSubtitle: string;
+  heroEyebrow: string;
+  heroTitle: string;
+  badgeLabel: string;
+  introEyebrow: string;
+  introTitle: string;
+  step1Text: string;
+  step2Text: string;
+  step3Text: string;
 }
 
-export const DEFAULT_REFERRAL_SETTINGS: ReferralProgramSettings = {
-  enabled: true,
-  payoutMode: 'MONTHLY_SALARY',
-  salaryDayOfMonth: 1,
-  firstRechargePct: 15,
-  renewalPct: 10,
-  recurringMaxMonths: 0,
-  vendorBonusDays: 7,
-  vendorCustomerRewardType: 'BONUS_DAYS',
-  vendorCustomerRewardValue: 2,
-  minWithdrawalAmount: 500,
-};
-
 export async function getReferralSettings(): Promise<ReferralProgramSettings> {
-  const settings = await getSettings();
-  const raw = (settings.referralProgram as Partial<ReferralProgramSettings>) || {};
-  return {
-    enabled: raw.enabled ?? DEFAULT_REFERRAL_SETTINGS.enabled,
-    payoutMode: raw.payoutMode === 'INSTANT' ? 'INSTANT' : 'MONTHLY_SALARY',
-    salaryDayOfMonth: Math.min(28, Math.max(1, Number(raw.salaryDayOfMonth ?? DEFAULT_REFERRAL_SETTINGS.salaryDayOfMonth))),
-    firstRechargePct: Math.max(0, Number(raw.firstRechargePct ?? DEFAULT_REFERRAL_SETTINGS.firstRechargePct)),
-    renewalPct: Math.max(0, Number(raw.renewalPct ?? DEFAULT_REFERRAL_SETTINGS.renewalPct)),
-    recurringMaxMonths: Math.max(0, Number(raw.recurringMaxMonths ?? DEFAULT_REFERRAL_SETTINGS.recurringMaxMonths)),
-    vendorBonusDays: Math.max(0, Number(raw.vendorBonusDays ?? DEFAULT_REFERRAL_SETTINGS.vendorBonusDays)),
-    vendorCustomerRewardType: raw.vendorCustomerRewardType === 'WALLET_CASH' ? 'WALLET_CASH' : 'BONUS_DAYS',
-    vendorCustomerRewardValue: Math.max(0, Number(raw.vendorCustomerRewardValue ?? DEFAULT_REFERRAL_SETTINGS.vendorCustomerRewardValue)),
-    minWithdrawalAmount: Math.max(50, Number(raw.minWithdrawalAmount ?? DEFAULT_REFERRAL_SETTINGS.minWithdrawalAmount)),
-  };
+  const cfg = await getPublicAppConfig();
+  return cfg.referralProgram as ReferralProgramSettings;
 }
 
 function toYYYYMM(date: Date, addMonths = 0): string {
@@ -253,12 +238,13 @@ export async function applyReferralForCustomer(customerId: string, rawCode: stri
 
     const friendLabel = customer.name?.trim() || `Customer ••••${customer.phone.slice(-4)}`;
     const referrerLabel = referrer.name?.trim() || referrer.referralCode;
+    const { platformName } = await getPublicAppConfig();
 
     sendNotification({
       customerId: referrer.id,
       type: 'CUSTOMER_REFERRAL_JOINED',
       title: '👥 New Friend Joined via Your Link!',
-      body: `${friendLabel} joined All Time Market using your code! If they register a store & recharge a plan, your wallet commission activates automatically.`,
+      body: `${friendLabel} joined ${platformName} using your code! If they register a store & recharge a plan, your wallet commission activates automatically.`,
       data: { referredCustomerId: customerId },
     }).catch(() => {});
 
@@ -266,7 +252,7 @@ export async function applyReferralForCustomer(customerId: string, rawCode: stri
       customerId,
       type: 'CUSTOMER_REFERRAL_LINKED',
       title: '🎁 Referral Code Linked!',
-      body: `You are connected with ${referrerLabel}. Welcome to All Time Market!`,
+      body: `You are connected with ${referrerLabel}. Welcome to ${platformName}!`,
       data: { referrerCustomerId: referrer.id, code: referrer.referralCode },
     }).catch(() => {});
 
@@ -512,11 +498,12 @@ export async function onVendorRequestApproved(vendorId: string) {
   });
   if (!vendor?.referredByCustomerId || vendor.referredByCustomerId === vendor.customerId) return;
 
+  const { platformName } = await getPublicAppConfig();
   await sendNotification({
     customerId: vendor.referredByCustomerId,
     type: 'VENDOR_REFERRAL_APPROVED',
     title: '✅ Referred Shop Approved!',
-    body: `${vendor.shopName} is now live on All Time Market! When they recharge a plan, your monthly commission begins automatically.`,
+    body: `${vendor.shopName} is now live on ${platformName}! When they recharge a plan, your monthly commission begins automatically.`,
     data: { vendorId: vendor.id, shopName: vendor.shopName },
   }).catch(() => {});
 }

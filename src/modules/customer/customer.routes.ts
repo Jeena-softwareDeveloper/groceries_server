@@ -112,6 +112,12 @@ customerRoutes.get('/app/version', async (_req, res, next) => {
     });
   } catch (e) { next(e); }
 });
+customerRoutes.get('/app-config', async (_req, res, next) => {
+  try {
+    const { getPublicAppConfig } = await import('../admin/settings/settings.service.js');
+    sendSuccess(res, await getPublicAppConfig());
+  } catch (e) { next(e); }
+});
 customerRoutes.get('/areas', async (req, res, next) => {
   try {
     const districtId = req.query.districtId as string;
